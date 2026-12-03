@@ -149,13 +149,18 @@ serve budget; the log identifies it as `great_library`. Cursor and Antigravity
 do not support this pointer yet.
 
 Cue runs on the GPU serving host (see [Cue service](#cue-service)). A user
-message or a failed call is scored at once and waits at most 650 ms. Before a
-tool call Cue only starts scoring, and the tool result collects the score, so a
-tool slower than Cue costs no wait. One session in ten, fixed per session, is
-the holdout: Cue's fires there are logged as `holdout` and never served. If the
-service refuses a connection, Chromeria stops calling it for every session on
-that machine until a probe every 30 seconds sees it answer; a slow reply is a
-`timeout` for that call only. Exact keys never wait for Cue.
+message or a failed call is scored at once. A failed call waits until about 0.9
+s after Chromeria receives it, and a user message until 1.6 s. The longer wait
+for user messages, and the hook cut-off of 2.7 s instead of 2 s that it needs,
+are temporary. They are removed once Cue answers at least 98% of user messages
+within the old limit (about 0.9 s) over one day on bestia and rocky
+(toolboxmd/chromeria#248). Before a tool call Cue only starts scoring, and the
+tool result collects the score, so a tool slower than Cue costs no wait. One
+session in ten, fixed per session, is the holdout: Cue's fires there are logged
+as `holdout` and never served. If the service refuses a connection, Chromeria
+stops calling it for every session on that machine until a probe every 30
+seconds sees it answer; a slow reply is a `timeout` for that call only. Exact
+keys never wait for Cue.
 
 Served text says it comes from the user's own ContextMD store. On OpenCode it is
 added to the user's message rather than the tool output.
@@ -208,8 +213,10 @@ Codex instance, with trust hashes recorded where that instance's Codex reads
 them), keeps other hooks, file permissions and symlinks, and backs up each
 changed file as `<file>.contextmd-backup`. The hook finds the server through
 Chromeria's `<base>/userdata/server-runtime.json`. With the server down, the
-hook gives up at once; a slow or unreachable server is cut off after 2 seconds
-(4 for Grok), and the call runs unserved.
+hook gives up at once. A slow or unreachable server is cut off after 2.7 seconds
+(4 for Grok; on OpenCode 2, or 2.7 for a user message), and the call runs
+unserved. The 2.7 seconds are temporary and go back to 2 when the longer Cue
+wait for user messages [is removed](#what-is-served-when).
 
 To make shared and personal knowledge discoverable, add a `great_library`
 index-file path to that configuration, for example:

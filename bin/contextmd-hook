@@ -22,10 +22,13 @@ token=$(sed -n 's/.*"token" *: *"\([^"]*\)".*/\1/p' "$dir/hook-credential" 2>/de
 delivery=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
 nl='
 '
-# The serving cut-off is 2 s, connect included, while Cue is new ("first we make it work,
-# then we make it better"; user, 2026-10-13, chromeria#248); the faster aim is #248. Grok
-# takes served text only at PreToolUse and allows its hooks 5 s, so it waits 4 s (#230).
-deadline=2
+# TEMPORARY (toolboxmd/chromeria#248): the serving cut-off is 2.7 s, connect included, so a
+# user message can wait up to 1.6 s for Cue. Put back 2 s once Cue answers at least 98% of user
+# messages within the old limit (about 0.9 s) over one day on bestia and rocky. Every event gets
+# the cut-off, because the hook does not read its event; Chromeria still answers the others
+# within 1.2 s. Grok takes served text only at PreToolUse, so it waits 4 s (#230). Keep both
+# under the 5 s hook timeout that install.py sets.
+deadline=2.7
 [ "$harness" = grok ] && deadline=4
 reply=$(curl -s --fail --connect-timeout 1 -m "$deadline" -w "$nl%{http_code}" \
   -H "authorization: Bearer $token" -H "x-contextmd-harness: $harness" -H "x-contextmd-delivery: $delivery" \

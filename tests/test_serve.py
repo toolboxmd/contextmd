@@ -621,7 +621,7 @@ class InstallTest(unittest.TestCase):
             "#!/bin/sh\n"
             f'echo "$*" >> {self.calls}\n'
             'case "$3" in issue) n=$(wc -l < ' + str(self.calls) + ' | tr -d " ");'
-            ' echo "{\\"sessionId\\": \\"s$n\\", \\"token\\": \\"tok$n\\", \\"expiresAt\\": \\"2027-01-01\\"}";; esac\n')
+            ' echo "{\\"sessionId\\": \\"s$n\\", \\"token\\": \\"tok$n\\", \\"expiresAt\\": \\"2099-01-01\\"}";; esac\n')
         (self.bin / "t3").chmod(0o755)
         (self.bin / "codex").write_text(
             "#!/usr/bin/env python3\n"
@@ -1066,21 +1066,26 @@ SLOW_REPLY_SCRIPT = r"""
 const [pluginPath] = process.argv.slice(2);
 globalThis.fetch = (url, init) => new Promise((resolve, reject) => {
   if (!url.endsWith("/moment")) return resolve({ status: 204, json: async () => ({}) });
-  const timer = setTimeout(() => resolve({ status: 200, json: async () => ({ context: "SLOW RULE" }) }), 1500);
+  const timer = setTimeout(() => resolve({ status: 200, json: async () => ({ context: "SLOW RULE" }) }), 2300);
   init.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); });
 });
 const { default: plugin } = await import(pluginPath);
 const hooks = await plugin.server({ directory: "/tmp" });
+const shown = async () => {
+  const m = { messages: [{ info: { role: "user", id: "m1", sessionID: "s" }, parts: [] }] };
+  await hooks["experimental.chat.messages.transform"]({}, m);
+  return m.messages[0].parts.map((p) => p.text);
+};
 await hooks["tool.execute.after"]({ tool: "bash", sessionID: "s", callID: "c", args: {} }, { output: "", metadata: { exit: 0 } });
-const m = { messages: [{ info: { role: "user", id: "m1", sessionID: "s" }, parts: [] }] };
-await hooks["experimental.chat.messages.transform"]({}, m);
-console.log(JSON.stringify(m.messages[0].parts.map((p) => p.text)));
+const tool = await shown();
+await hooks["chat.message"]({ sessionID: "s" });
+console.log(JSON.stringify({ tool, message: await shown() }));
 """
 
 
 class OpenCodeCutoffTest(unittest.TestCase):
-    def test_a_reply_within_two_seconds_reaches_opencode(self):
-        # Serving cut-off 2 s while Cue is new (chromeria#248); the plugin aborted at 1 s.
+    def test_only_a_user_message_waits_past_two_seconds(self):
+        # Temporary while Cue is slow (toolboxmd/chromeria#248): a reply after 2.3 s.
         with tempfile.TemporaryDirectory() as d:
             base = Path(d)
             (base / "userdata" / "contextmd").mkdir(parents=True)
@@ -1093,7 +1098,7 @@ class OpenCodeCutoffTest(unittest.TestCase):
             script.write_text(SLOW_REPLY_SCRIPT)
             done = subprocess.run(["node", str(script), str(plugin)], capture_output=True, text=True, timeout=30)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertEqual(json.loads(done.stdout), ["SLOW RULE"])
+            self.assertEqual(json.loads(done.stdout), {"tool": [], "message": ["SLOW RULE"]})
 
 
 class HookScriptTest(unittest.TestCase):
@@ -1233,13 +1238,13 @@ class HookScriptTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
-    def test_hooks_wait_two_seconds_and_grok_four(self):
-        # The serving cut-off is 2 s while Cue is new (user decision 2026-10-13, chromeria#248):
-        # a moment answered in 1.5 s now reaches every harness. Grok, which takes served text only
-        # at PreToolUse and allows hooks 5 s, waits 4 s (chromeria#230).
+    def test_hooks_outlast_a_user_messages_cue_wait_and_grok_waits_four_seconds(self):
+        # Temporary while Cue is slow (toolboxmd/chromeria#248): Chromeria may answer a user message
+        # after 1.9 s, and the hook keeps margin for start-up and transfer. Grok, which takes served
+        # text only at PreToolUse and allows hooks 5 s, waits 4 s (chromeria#230).
         import http.server
         import threading
-        delay = {"s": 1.5}
+        delay = {"s": 2.3}
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
@@ -1272,11 +1277,11 @@ class HookScriptTest(unittest.TestCase):
                 run = lambda harness: subprocess.run(["/bin/sh", str(hook), harness, str(base)], input="{}",
                                                      capture_output=True, text=True, timeout=10, env=env)
                 self.assertEqual(run("claude").stdout, '{"rule":1}')
-                delay["s"] = 2.5
+                delay["s"] = 3.2
                 self.assertEqual(run("grok").stdout, '{"rule":1}')
                 started = time.time()
                 self.assertEqual(run("claude").stdout, "")
-                self.assertLess(time.time() - started, 2.4)
+                self.assertLess(time.time() - started, 3.1)
         finally:
             server.shutdown()
             server.server_close()
