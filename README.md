@@ -149,13 +149,18 @@ serve budget; the log identifies it as `great_library`. Cursor and Antigravity
 do not support this pointer yet.
 
 Cue runs on the GPU serving host (see [Cue service](#cue-service)). A user
-message or a failed call is scored at once and waits at most 650 ms. Before a
-tool call Cue only starts scoring, and the tool result collects the score, so a
-tool slower than Cue costs no wait. One session in ten, fixed per session, is
-the holdout: Cue's fires there are logged as `holdout` and never served. If the
-service refuses a connection, Chromeria stops calling it for every session on
-that machine until a probe every 30 seconds sees it answer; a slow reply is a
-`timeout` for that call only. Exact keys never wait for Cue.
+message or a failed call is scored at once. A failed call waits until about 0.9
+s after Chromeria receives it, and a user message until 1.6 s. The longer wait
+for user messages, and the hook cut-off of 2.7 s instead of 2 s that it needs,
+are temporary. They are removed once Cue answers at least 98% of user messages
+within the old limit (about 0.9 s) over one day on bestia and rocky
+(toolboxmd/chromeria#248). Before a tool call Cue only starts scoring, and the
+tool result collects the score, so a tool slower than Cue costs no wait. One
+session in ten, fixed per session, is the holdout: Cue's fires there are logged
+as `holdout` and never served. If the service refuses a connection, Chromeria
+stops calling it for every session on that machine until a probe every 30
+seconds sees it answer; a slow reply is a `timeout` for that call only. Exact
+keys never wait for Cue.
 
 Served text says it comes from the user's own ContextMD store. On OpenCode it is
 added to the user's message rather than the tool output.

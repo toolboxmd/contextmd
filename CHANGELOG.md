@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.1] - 2026-12-03
+
+### Changed
+
+- Give user messages up to 1.6 s for Cue, temporarily (toolboxmd/chromeria#248)
+
 ## [1.3.0] - 2026-11-18
 
 ### Added

@@ -64,7 +64,10 @@ async function moment(raw, { pointer: wantsPointer = false } = {}) {
         ...(pointerDelivery ? { "x-contextmd-pointer-delivery": pointerDelivery } : {}),
       },
       body: JSON.stringify(raw),
-      signal: AbortSignal.timeout(2000), // the serving cut-off while Cue is new (chromeria#248)
+      // TEMPORARY (toolboxmd/chromeria#248): a user message gets 2.7 s, so it can wait up to 1.6 s
+      // for Cue. Put back 2 s once Cue answers at least 98% of user messages within the old limit
+      // (about 0.9 s) over one day on bestia and rocky.
+      signal: AbortSignal.timeout(raw.hook === "chat.message" ? 2700 : 2000),
     });
     if (res.status !== 200) return null;
     const reply = await res.json();
