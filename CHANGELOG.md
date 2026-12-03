@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Give user messages up to 1.6 s for Cue, temporarily (toolboxmd/chromeria#248)
+- Give user messages up to 1.6 s for Cue, temporarily, until Cue answers at least 98% of them within the old limit (about 0.9 s) over one day on bestia and rocky (toolboxmd/chromeria#248)
 
 ## [1.3.0] - 2026-11-18
 

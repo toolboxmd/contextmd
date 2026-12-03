@@ -213,8 +213,10 @@ Codex instance, with trust hashes recorded where that instance's Codex reads
 them), keeps other hooks, file permissions and symlinks, and backs up each
 changed file as `<file>.contextmd-backup`. The hook finds the server through
 Chromeria's `<base>/userdata/server-runtime.json`. With the server down, the
-hook gives up at once; a slow or unreachable server is cut off after 2 seconds
-(4 for Grok), and the call runs unserved.
+hook gives up at once. A slow or unreachable server is cut off after 2.7 seconds
+(4 for Grok; on OpenCode 2, or 2.7 for a user message), and the call runs
+unserved. The 2.7 seconds are temporary and go back to 2 when the longer Cue
+wait for user messages [is removed](#what-is-served-when).
 
 To make shared and personal knowledge discoverable, add a `great_library`
 index-file path to that configuration, for example:
