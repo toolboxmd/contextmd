@@ -317,7 +317,7 @@ class ContractTest(unittest.TestCase):
         try:
             entry(self.keys_dir, "a", "A.", command="ls")
             self.bash("PostToolUse", "ls", tool_response={})
-            self.assertEqual(self.log()[-1]["owners"], {str(self.keys_dir): "feedface"})
+            self.assertEqual(self.log()[-1]["owners"], {os.path.realpath(self.keys_dir): "feedface"})
         finally:
             subprocess.run(["rm", "-rf", str(git)], check=True)
 
@@ -393,7 +393,7 @@ class ContractTest(unittest.TestCase):
         self.cfg.write_text("{not json")
         self.assertIsNone(self.bash("PreToolUse", "gh pr create"))
         last = self.log(session=False)[-1]
-        self.assertEqual((last["status"], last["session"]), ("bad_config", None))
+        self.assertEqual((last["status"], last["session"]), ("bad_config", self.session))
 
     def test_an_unjoined_session_is_not_served(self):
         entry(self.keys_dir, "pr", "Rule.", command="gh pr create", must_know_before="true")

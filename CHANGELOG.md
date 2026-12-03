@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.3.2] - 2026-12-03
+
+### Changed
+
+- Contract tests expect the session and resolved store path that Chromeria records (#94)
+
 ## [1.3.1] - 2026-12-03
 
 ### Changed
