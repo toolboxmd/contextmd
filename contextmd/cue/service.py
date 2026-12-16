@@ -8,9 +8,10 @@
 API (bound to one address, the tailnet's; the caller is a Chromeria serving module):
 
     POST /score  {"items": [[kind, text], ...], "moment": {"kind": ..., "call": ..., "output": ...},
-                  "entries": [{"id": ..., "doc": "<name>: <applies>"}], "deadline_ms": 1500}
+                  "entries": [{"id": ..., "doc": "<name>: <applies>"}], "deadline_ms": 1500,
+                  "prefilter_top_k": 16}  # optional; 0 or null bypasses pre-filtering for full-corpus eval
              ->  {"adapter": id, "threshold": t, "scores": {id: score}, "ms": n, "queue_ms": n, "window_chars": n,
-                  "window_tokens": n, "window_cut": bool}
+                  "window_tokens": n, "window_cut": bool, "entries_total": n, "entries_scored": n}
                  503 {"error": "expired"} when the request waited past its deadline for the GPU
     GET  /health -> {"ok": true, "adapter": id, "threshold": t}
 
@@ -57,7 +58,12 @@ class Variant:
         self.spec = spec
         self.threshold = float(spec["threshold"])
         raw_k = spec.get("prefilter_top_k", DEFAULT_PREFILTER_TOP_K)
-        self.prefilter_top_k = 0 if raw_k is None else max(0, int(raw_k))
+        if raw_k is None:
+            self.prefilter_top_k = 0
+        elif isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 0:
+            raise ValueError("prefilter_top_k must be a non-negative integer or null")
+        else:
+            self.prefilter_top_k = raw_k
 
 
 def _moment_priority(kind: str | None) -> int:
@@ -201,9 +207,20 @@ def parse_request(raw: bytes) -> dict:
         if moment.get(key) is not None and not isinstance(moment[key], str):
             raise ValueError(f"moment.{key} must be text")
     deadline = req.get("deadline_ms", 1500)
-    if not isinstance(deadline, (int, float)) or deadline <= 0:
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
         raise ValueError("deadline_ms must be a positive number")
-    return {"items": pairs, "entries": entries, "moment": moment, "deadline_ms": float(deadline)}
+    if "prefilter_top_k" not in req:
+        req_top_k = None
+    else:
+        raw_k = req["prefilter_top_k"]
+        if raw_k is None:
+            req_top_k = 0
+        elif isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 0:
+            raise ValueError("prefilter_top_k must be a non-negative integer or null")
+        else:
+            req_top_k = raw_k
+    return {"items": pairs, "entries": entries, "moment": moment, "deadline_ms": float(deadline),
+            "prefilter_top_k": req_top_k}
 
 
 class _CueHTTPServer(ThreadingHTTPServer):
@@ -266,7 +283,8 @@ def make_server(host: str, port: int, variant: Variant, score,
 
             entries = req["entries"]
             all_docs = [e["doc"] for e in entries]
-            selected_idx = selector.select(text, all_docs, top_k=top_k)
+            effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
+            selected_idx = selector.select(text, all_docs, top_k=effective_top_k)
             selected_docs = [all_docs[i] for i in selected_idx]
 
             deadline_at = arrived + req["deadline_ms"] / 1000.0

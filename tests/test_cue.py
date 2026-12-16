@@ -183,6 +183,50 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(out["scores"][pid], 0.0)
             self.assertLess(out["scores"][pid], out["threshold"])
 
+    def test_prefilter_can_be_bypassed_per_request_or_variant_for_full_corpus_eval(self):
+        entries = [{"id": f"e-{i:03d}", "doc": f"Topic {i}: rule {i}"} for i in range(80)]
+        base_req = {"items": [["user", "rule 42"]], "moment": {"kind": "user_message"}, "entries": entries}
+
+        # Per-request bypass (prefilter_top_k: 0 or null) scores the full corpus without changing server default.
+        status, out = self.post({**base_req, "prefilter_top_k": 0})
+        self.assertEqual(status, 200)
+        self.assertEqual((out["entries_total"], out["entries_scored"]), (80, 80))
+        self.assertEqual(len(self.scorer.calls[-1][1]), 80)
+
+        status, out = self.post({**base_req, "prefilter_top_k": None})
+        self.assertEqual(status, 200)
+        self.assertEqual(out["entries_scored"], 80)
+
+        # Per-request override (prefilter_top_k: 5) and default fallback (16) both work.
+        status, out = self.post({**base_req, "prefilter_top_k": 5})
+        self.assertEqual((status, out["entries_scored"]), (200, 5))
+        status, out = self.post(base_req)
+        self.assertEqual((status, out["entries_scored"]), (200, service.DEFAULT_PREFILTER_TOP_K))
+
+        # Invalid prefilter_top_k values are rejected cleanly with 400.
+        for bad_k in (-1, True, "16", 1.5):
+            status, _ = self.post({**base_req, "prefilter_top_k": bad_k})
+            self.assertEqual(status, 400, bad_k)
+
+        # Variant-level prefilter_top_k: 0 disables pre-filtering by default.
+        scorer = FakeScorer()
+        server = service.make_server(
+            "127.0.0.1", 0, service.Variant("eval", {"threshold": 0.5, "prefilter_top_k": 0}), scorer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_address[1]}/score",
+                data=json.dumps(base_req).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                out = json.loads(r.read())
+            self.assertEqual((out["entries_total"], out["entries_scored"]), (80, 80))
+            self.assertEqual(len(scorer.calls[-1][1]), 80)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_negative_threshold_keeps_pruned_entries_strictly_below_threshold(self):
         scorer = FakeScorer()
         server = service.make_server("127.0.0.1", 0, service.Variant("vneg", {"threshold": -0.5}),
