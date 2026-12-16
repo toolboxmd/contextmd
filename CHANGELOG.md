@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.0] - 2026-12-16
+
+### Added
+
+- Fix MAX_ENTRIES=64 Cue outage with BM25 pre-filtering, eliminate CUDA CPU spin-wait and BrokenPipeError spam, surface cue/rejected health alerts, and optimize hook and SQLite health queries (#97)
+
 ## [1.3.2] - 2026-12-03
 
 ### Changed

@@ -384,9 +384,9 @@ class CueHealthTest(HealthFixture, unittest.TestCase):
         self.cue("ok", 2, kind="tool_failure", cue_ms=50)
         text = self.day()
         self.assertIn("Cue claude tool result: scored 21, unavailable 6 (28.6%), available 15, timeout 3 (20.0%),"
-                      " lost 2 (13.3%), ok 10; round trip p50/p90 500/900 ms", text)
+                      " lost 2 (13.3%), rejected 0 (0.0%), ok 10; round trip p50/p90 500/900 ms", text)
         self.assertIn("Cue claude tool failure: scored 2, unavailable 0 (0.0%), available 2, timeout 0 (0.0%),"
-                      " lost 0 (0.0%), ok 2; round trip p50/p90 50/50 ms", text)
+                      " lost 0 (0.0%), rejected 0 (0.0%), ok 2; round trip p50/p90 50/50 ms", text)
         self.assertNotIn("Cue claude pre-tool", text)
 
     def test_server_duration_is_stored_in_seconds_under_either_name(self):
@@ -583,7 +583,7 @@ class CueHealthTest(HealthFixture, unittest.TestCase):
         self.cue("not_called", 100, at=NOW - 2 * DAY + 12 * H)  # all unavailable before
         self.cue("not_called", 15, at=NOW - DAY + 12 * H)
         self.cue("ok", 85, at=NOW - DAY + 12 * H, cue_ms=300)
-        self.assertIn("previous: unavailable 100.0%, timeout -, lost -", self.day(start=NOW - DAY))
+        self.assertIn("previous: unavailable 100.0%, timeout -, lost -, rejected -", self.day(start=NOW - DAY))
         self.db.execute("DELETE FROM moments")
         self.db.commit()
         self.cue("not_called", 1, at=NOW - 2 * DAY + 12 * H)
@@ -591,9 +591,22 @@ class CueHealthTest(HealthFixture, unittest.TestCase):
         self.cue("not_called", 15, at=NOW - DAY + 12 * H)
         self.cue("ok", 85, at=NOW - DAY + 12 * H, cue_ms=300)
         text = self.run_health("--from", iso(NOW - DAY), "--to", iso(NOW))
-        self.assertIn("previous: unavailable 1.0%, timeout 0.0%, lost 0.0%", text)
+        self.assertIn("previous: unavailable 1.0%, timeout 0.0%, lost 0.0%, rejected 0.0%", text)
         [issue] = self.filed("toolboxmd/contextmd")
         self.assertIn("ContextMD-Class: cue/unavailable", issue["body"])
+
+    def test_cue_rejected_is_first_class_and_files_in_contextmd(self):
+        self.cue("ok", 100, at=NOW - 2 * DAY + 12 * H, cue_ms=250)
+        self.cue("ok", 85, at=NOW - DAY + 12 * H, cue_ms=250)
+        self.cue("rejected", 15, at=NOW - DAY + 12 * H)
+        text = self.run_health("--from", iso(NOW - DAY), "--to", iso(NOW))
+        self.assertIn("rejected 15 (15.0%) *", text)
+        self.assertNotIn(", other ", text)
+        self.assertIn("previous: unavailable 0.0%, timeout 0.0%, lost 0.0%, rejected 0.0%", text)
+        [issue] = self.filed("toolboxmd/contextmd")
+        self.assertIn("ContextMD-Class: cue/rejected", issue["body"])
+        self.assertIn("15 of 100 Cue moments", issue["body"])
+        self.assertEqual(self.filed("toolboxmd/chromeria"), [])
 
 if __name__ == "__main__":
     unittest.main()

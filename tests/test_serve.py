@@ -1323,6 +1323,93 @@ class HookScriptTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_contextmd_skip_exits_before_touching_server(self):
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(self.path)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        hook = BIN.parent / "contextmd-hook"
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                base = Path(d)
+                (base / "userdata" / "contextmd").mkdir(parents=True)
+                (base / "userdata" / "server-runtime.json").write_text(
+                    json.dumps({"origin": f"http://127.0.0.1:{server.server_port}"}))
+                (base / "userdata" / "contextmd" / "hook-credential").write_text(json.dumps({"token": "tok"}))
+                env = dict(os.environ, CONTEXTMD_SKIP="1")
+                for shell in ("/bin/sh", "/bin/dash"):
+                    if not Path(shell).exists():
+                        continue
+                    done = subprocess.run([shell, str(hook), "grok", str(base)], input="{}",
+                                          capture_output=True, text=True, timeout=5, env=env)
+                    self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+                self.assertEqual(seen, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_hook_parses_multiline_and_decoy_json_under_sh_and_dash(self):
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                seen.append((self.path, self.headers.get("authorization"), self.headers.get("x-contextmd-delivery")))
+                if self.path.endswith("/moment"):
+                    out = b'{"ok":1}'
+                    self.send_response(200)
+                    self.send_header("content-length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                else:
+                    self.send_response(204)
+                    self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        hook = BIN.parent / "contextmd-hook"
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                base = Path(d)
+                (base / "userdata" / "contextmd").mkdir(parents=True)
+                # Multi-line JSON with decoy value mentioning "origin", no trailing newline.
+                (base / "userdata" / "server-runtime.json").write_text(
+                    '{\n  "note": "origin",\n  "origin" : "http://127.0.0.1:' + str(server.server_port) + '"\n}')
+                (base / "userdata" / "contextmd" / "hook-credential").write_text(
+                    '{"note": "token", "token": "tok-multiline"}')
+                env = {k: v for k, v in os.environ.items() if k not in ("CONTEXTMD_SKIP", "GROK_HOOK_NAME")}
+                for shell in ("/bin/sh", "/bin/dash"):
+                    if not Path(shell).exists():
+                        continue
+                    seen.clear()
+                    done = subprocess.run([shell, str(hook), "claude", str(base)], input="{}",
+                                          capture_output=True, text=True, timeout=10, env=env)
+                    self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '{"ok":1}', ""), shell)
+                    self.assertEqual(len(seen), 2, shell)
+                    delivery = seen[0][2]
+                    self.assertTrue(delivery and delivery.isalnum(), (shell, delivery))
+                    self.assertEqual(seen[0][1], "Bearer tok-multiline")
+                    self.assertEqual(seen[1][0], f"/contextmd/v1/settle/{delivery}")
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
