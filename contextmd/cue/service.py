@@ -8,9 +8,10 @@
 API (bound to one address, the tailnet's; the caller is a Chromeria serving module):
 
     POST /score  {"items": [[kind, text], ...], "moment": {"kind": ..., "call": ..., "output": ...},
-                  "entries": [{"id": ..., "doc": "<name>: <applies>"}], "deadline_ms": 1500}
+                  "entries": [{"id": ..., "doc": "<name>: <applies>"}], "deadline_ms": 1500,
+                  "prefilter_top_k": 16}  # optional; 0 or null bypasses pre-filtering for full-corpus eval
              ->  {"adapter": id, "threshold": t, "scores": {id: score}, "ms": n, "queue_ms": n, "window_chars": n,
-                  "window_tokens": n, "window_cut": bool}
+                  "window_tokens": n, "window_cut": bool, "entries_total": n, "entries_scored": n}
                  503 {"error": "expired"} when the request waited past its deadline for the GPU
     GET  /health -> {"ok": true, "adapter": id, "threshold": t}
 
@@ -24,8 +25,11 @@ callers. Deploys and rollbacks are appended to the deployments log.
 from __future__ import annotations
 
 import datetime
+import heapq
 import json
 import os
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -33,13 +37,17 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import window as W
+from . import prefilter, window as W
 
-MAX_BODY = 1_048_576
-MAX_ENTRIES = 64
+MAX_BODY = 4_194_304
+MAX_ENTRIES = 1024
 MAX_DOC_CHARS = 4000
 MAX_ITEMS = 400
+DEFAULT_PREFILTER_TOP_K = prefilter.DEFAULT_TOP_K
 UNIT = "contextmd-cue.service"
+
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError)
+_DISCONNECT_POLL_S = 0.05
 
 
 class Variant:
@@ -49,6 +57,116 @@ class Variant:
         self.id = vid
         self.spec = spec
         self.threshold = float(spec["threshold"])
+        raw_k = spec.get("prefilter_top_k", DEFAULT_PREFILTER_TOP_K)
+        if raw_k is None:
+            self.prefilter_top_k = 0
+        elif isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 0:
+            raise ValueError("prefilter_top_k must be a non-negative integer or null")
+        else:
+            self.prefilter_top_k = raw_k
+
+
+def _moment_priority(kind: str | None) -> int:
+    """Lower value runs sooner on the GPU: interactive user messages beat background tool moments."""
+    if kind == "user_message":
+        return 0
+    if kind == "tool_failure":
+        return 1
+    return 2
+
+
+def _client_disconnected(sock: socket.socket | None) -> bool:
+    """Non-blocking probe: True when the client already closed or reset its TCP connection."""
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+    except (OSError, ValueError):
+        return True
+    if not readable:
+        return False
+    try:
+        peek = sock.recv(1, socket.MSG_PEEK)
+        return peek == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except _CLIENT_DISCONNECT_ERRORS:
+        return True
+
+
+class _WaitTicket:
+    __slots__ = ("cancelled",)
+
+    def __init__(self):
+        self.cancelled = False
+
+
+class _PriorityGate:
+    """Single-slot GPU gate ordering queued requests by priority, FIFO within priority.
+
+    Drops waiters whose deadline passed or whose client socket closed without
+    running GPU work or waiting for the active call to finish.
+    """
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._busy = False
+        self._seq = 0
+        self._waiters: list[tuple[int, int, _WaitTicket]] = []
+
+    def _prune(self) -> None:
+        while self._waiters and self._waiters[0][2].cancelled:
+            heapq.heappop(self._waiters)
+
+    def acquire(self, priority: int, deadline_at: float, is_disconnected) -> str:
+        with self._cond:
+            self._prune()
+            if time.monotonic() > deadline_at:
+                return "expired"
+            if is_disconnected():
+                return "disconnected"
+            if not self._busy and not self._waiters:
+                self._busy = True
+                return "acquired"
+            self._seq += 1
+            ticket = _WaitTicket()
+            heapq.heappush(self._waiters, (priority, self._seq, ticket))
+            try:
+                while True:
+                    self._prune()
+                    if not self._busy and self._waiters and self._waiters[0][2] is ticket:
+                        heapq.heappop(self._waiters)
+                        if time.monotonic() > deadline_at:
+                            self._cond.notify_all()
+                            return "expired"
+                        if is_disconnected():
+                            self._cond.notify_all()
+                            return "disconnected"
+                        self._busy = True
+                        return "acquired"
+                    remaining = deadline_at - time.monotonic()
+                    if remaining <= 0:
+                        ticket.cancelled = True
+                        self._prune()
+                        self._cond.notify_all()
+                        return "expired"
+                    if is_disconnected():
+                        ticket.cancelled = True
+                        self._prune()
+                        self._cond.notify_all()
+                        return "disconnected"
+                    self._cond.wait(timeout=min(remaining, _DISCONNECT_POLL_S))
+            except BaseException:
+                ticket.cancelled = True
+                self._prune()
+                self._cond.notify_all()
+                raise
+
+    def release(self) -> None:
+        with self._cond:
+            self._busy = False
+            self._prune()
+            self._cond.notify_all()
 
 
 def load_config(path: Path) -> dict:
@@ -89,23 +207,52 @@ def parse_request(raw: bytes) -> dict:
         if moment.get(key) is not None and not isinstance(moment[key], str):
             raise ValueError(f"moment.{key} must be text")
     deadline = req.get("deadline_ms", 1500)
-    if not isinstance(deadline, (int, float)) or deadline <= 0:
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
         raise ValueError("deadline_ms must be a positive number")
-    return {"items": pairs, "entries": entries, "moment": moment, "deadline_ms": float(deadline)}
+    if "prefilter_top_k" not in req:
+        req_top_k = None
+    else:
+        raw_k = req["prefilter_top_k"]
+        if raw_k is None:
+            req_top_k = 0
+        elif isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 0:
+            raise ValueError("prefilter_top_k must be a non-negative integer or null")
+        else:
+            req_top_k = raw_k
+    return {"items": pairs, "entries": entries, "moment": moment, "deadline_ms": float(deadline),
+            "prefilter_top_k": req_top_k}
 
 
-def make_server(host: str, port: int, variant: Variant, score) -> ThreadingHTTPServer:
+class _CueHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_server(host: str, port: int, variant: Variant, score,
+                prefilter_top_k: int | None = None) -> ThreadingHTTPServer:
     """A server for one variant. ``score(window, docs) -> (scores, info)`` runs on the GPU, one call at a time."""
-    gpu = threading.Lock()
+    gate = _PriorityGate()
+    selector = prefilter.Prefilter()
+    top_k = variant.prefilter_top_k if prefilter_top_k is None else max(0, int(prefilter_top_k))
+    pruned_score = 0.0 if variant.threshold > 0.0 else variant.threshold - 1.0
 
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, code, obj):
+        def reply(self, code, obj) -> bool:
             body = json.dumps(obj).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return True
+            except _CLIENT_DISCONNECT_ERRORS:
+                return False
 
         def do_GET(self):
             if self.path != "/health":
@@ -116,38 +263,71 @@ def make_server(host: str, port: int, variant: Variant, score) -> ThreadingHTTPS
             arrived = time.monotonic()
             if self.path != "/score":
                 return self.reply(404, {"error": "not found"})
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self.reply(400, {"error": "body size"})
             if length <= 0 or length > MAX_BODY:
                 return self.reply(413 if length > MAX_BODY else 400, {"error": "body size"})
             try:
-                req = parse_request(self.rfile.read(length))
+                raw = self.rfile.read(length)
+            except _CLIENT_DISCONNECT_ERRORS:
+                return
+            try:
+                req = parse_request(raw)
                 m = req["moment"]
-                text = W.window(req["items"], m.get("kind", "user_message"), m.get("call"), m.get("output"))
+                kind = m.get("kind") or "user_message"
+                text = W.window(req["items"], kind, m.get("call"), m.get("output"))
             except Exception as exc:  # any input the window cannot be built from is the caller's error
                 return self.reply(400, {"error": f"{type(exc).__name__}: {exc}"})
-            with gpu:
+
+            entries = req["entries"]
+            all_docs = [e["doc"] for e in entries]
+            effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
+            selected_idx = selector.select(text, all_docs, top_k=effective_top_k)
+            selected_docs = [all_docs[i] for i in selected_idx]
+
+            deadline_at = arrived + req["deadline_ms"] / 1000.0
+            disconnected = lambda: _client_disconnected(self.connection)
+            state = gate.acquire(_moment_priority(kind), deadline_at, disconnected)
+            if state == "disconnected":
+                return
+            if state == "expired":
+                waited = time.monotonic() - arrived
+                self.reply(503, {"error": "expired", "queue_ms": round(waited * 1000, 1)})
+                return
+            try:
                 waited = time.monotonic() - arrived
                 if waited * 1000 > req["deadline_ms"]:
-                    return self.reply(503, {"error": "expired", "queue_ms": round(waited * 1000, 1)})
+                    self.reply(503, {"error": "expired", "queue_ms": round(waited * 1000, 1)})
+                    return
+                if disconnected():
+                    return
                 t = time.monotonic()
                 try:
-                    scores, info = score(text, [e["doc"] for e in req["entries"]])
+                    sel_scores, info = score(text, selected_docs)
                 except ValueError as exc:
-                    return self.reply(400, {"error": str(exc)})
+                    self.reply(400, {"error": str(exc)})
+                    return
                 except Exception as exc:  # a scorer failure (CUDA out of memory) answers, never drops the call
-                    return self.reply(500, {"error": type(exc).__name__})
+                    self.reply(500, {"error": type(exc).__name__})
+                    return
                 ms = (time.monotonic() - t) * 1000
+            finally:
+                gate.release()
+
+            full_scores = [pruned_score] * len(entries)
+            for idx, s in zip(selected_idx, sel_scores):
+                full_scores[idx] = s
             self.reply(200, {"adapter": variant.id, "threshold": variant.threshold,
-                             "scores": {e["id"]: s for e, s in zip(req["entries"], scores)},
+                             "scores": {e["id"]: s for e, s in zip(entries, full_scores)},
                              "ms": round(ms, 1), "queue_ms": round(waited * 1000, 1), "window_chars": len(text),
-                             **info})
+                             "entries_total": len(entries), "entries_scored": len(selected_idx), **info})
 
         def log_message(self, *args):  # no access log: windows and moments stay off this host's disk
             pass
 
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    return server
+    return _CueHTTPServer((host, port), Handler)
 
 
 # Warm-up windows: synthetic, of growing length, so a compiled variant has traced its dynamic shapes before it

@@ -5,7 +5,7 @@ From the serving log, per harness and moment kind:
 - **Cue:** moments of kind ``user_message``, ``tool_result`` and ``tool_failure`` with a ``cue_status``
   other than ``started`` (a pre-tool moment only starts a request). The buckets are exclusive:
   *unavailable* (``not_called``, ``connect_failed``: the server could not reach Cue) is rated over all
-  scored moments; *timeout*, *lost*, *ok* and *other* over the available ones. Round trip is the
+  scored moments; *timeout*, *lost*, *rejected*, *ok* and *other* over the available ones. Round trip is the
   nearest-rank p50/p90 of ``cue_ms`` over ``ok`` rows only, so it understates the slow tail.
 - **Server duration:** nearest-rank p50/p90/max of the server's own time, stored in seconds
   (``server_ms``, or ``server_seconds`` once chromeria#250 renames it).
@@ -66,6 +66,38 @@ def nearest_rank(values: list[float], q: float) -> float | None:
     return values[max(0, math.ceil(q * len(values)) - 1)] if values else None
 
 
+def _load_sources(ledger: sqlite3.Connection) -> dict[tuple[str, str], tuple[float, bool, bool]]:
+    """Aggregate Observer source sync/completeness per ``(harness, session_id)`` without correlated subqueries."""
+    try:
+        err_paths = {(h, p) for h, p in ledger.execute("SELECT harness, source_path FROM import_errors")}
+        rows = ledger.execute(
+            "SELECT harness, session_id, imported_at, read_offset, size_bytes, sha256, path"
+            " FROM sources WHERE session_id IS NOT NULL"
+        )
+        agg: dict[tuple[str, str], list] = {}
+        for h, s, imported, offset, size, sha, path in rows:
+            tail = h != "opencode" and offset < size
+            if h == "opencode":
+                prefix = path.split("#", 1)[0] if "#" in path else ""
+                incomplete = (sha == "") or ((h, path) in err_paths) or ((h, prefix) in err_paths)
+            else:
+                incomplete = False
+            key = (h, s)
+            cur = agg.get(key)
+            if cur is None:
+                agg[key] = [imported, tail, incomplete]
+            else:
+                if imported < cur[0]:
+                    cur[0] = imported
+                if tail:
+                    cur[1] = True
+                if incomplete:
+                    cur[2] = True
+        return {k: (v[0], v[1], v[2]) for k, v in agg.items()}
+    except sqlite3.Error as exc:
+        raise ObserverError(str(exc)) from exc
+
+
 def measure(db_path: Path, ledger: Path | None, start: float, end: float) -> Measures:
     from .report import Observer
     observer = Observer(ledger)
@@ -76,10 +108,33 @@ def measure(db_path: Path, ledger: Path | None, start: float, end: float) -> Mea
     try:
         m = Measures(start, end)
         _serving(db, m)
-        _observed(db, con, m)
+        _observed(db, con, m, _load_sources(con))
         return m
     finally:
         db.close()
+        con.close()
+
+
+def measure_pair(db_path: Path, ledger: Path | None, start: float, end: float) -> tuple[Measures, Measures]:
+    """Measure the current ``[start, end)`` and equal-length previous window, sharing DB handles and Observer sources."""
+    from .report import Observer
+    observer = Observer(ledger)
+    con = observer.connect()
+    if con is None:
+        raise ObserverError(observer.error)
+    db = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
+    try:
+        sources = _load_sources(con)
+        current = Measures(start, end)
+        _serving(db, current)
+        _observed(db, con, current, sources)
+        previous = Measures(2 * start - end, start)
+        _serving(db, previous)
+        _observed(db, con, previous, sources)
+        return current, previous
+    finally:
+        db.close()
+        con.close()
 
 
 def _columns(db: sqlite3.Connection, table: str) -> set[str]:
@@ -89,31 +144,35 @@ def _columns(db: sqlite3.Connection, table: str) -> set[str]:
 def _serving(db: sqlite3.Connection, m: Measures) -> None:
     cols = _columns(db, "moments")
     window = (m.start, m.end)
-    if "cue_status" in cols:
-        rows = db.execute(f"""SELECT id, harness, kind, cue_status, cue_ms FROM moments WHERE received_at >= ?
-                              AND received_at < ? AND cue_status IS NOT NULL AND cue_status != 'started'
-                              AND kind IN ({",".join("?" * len(KINDS))})""", (*window, *KINDS)).fetchall()
-        m.has_cue = bool(rows)
-        for mid, harness, kind, status, ms in rows:
-            c = m.cue.setdefault((harness or "unknown", kind), {"scored": 0, "unavailable": 0, "timeout": 0, "lost": 0,
-                                                                 "ok": 0, "other": 0, "ms": [], "ids": defaultdict(list)})
-            bucket = ("unavailable" if status in UNAVAILABLE else status if status in ("timeout", "lost", "ok")
+    has_cue = "cue_status" in cols
+    seconds = "server_seconds" if "server_seconds" in cols else "server_ms"
+    cue_cols = ", cue_status, cue_ms" if has_cue else ", NULL, NULL"
+    durations: dict = defaultdict(list)
+    over_budget: Counter = Counter()
+    for mid, harness, kind, row_status, dur, cue_status, cue_ms in db.execute(
+        f"SELECT id, harness, kind, status, {seconds}{cue_cols} FROM moments"
+        f" WHERE received_at >= ? AND received_at < ?",
+        window,
+    ):
+        h = harness or "unknown"
+        if has_cue and cue_status is not None and cue_status != "started" and kind in KINDS:
+            m.has_cue = True
+            c = m.cue.setdefault((h, kind), {"scored": 0, "unavailable": 0, "timeout": 0, "lost": 0,
+                                             "rejected": 0, "ok": 0, "other": 0, "ms": [], "ids": defaultdict(list)})
+            bucket = ("unavailable" if cue_status in UNAVAILABLE
+                      else cue_status if cue_status in ("timeout", "lost", "rejected", "ok")
                       else "other")
             c["scored"] += 1
             c[bucket] += 1
             c["ids"][bucket].append(mid)
-            if status == "ok" and ms is not None:
-                c["ms"].append(ms)
-    seconds = "server_seconds" if "server_seconds" in cols else "server_ms"
-    durations: dict = defaultdict(list)
-    for harness, kind, s in db.execute(f"""SELECT harness, kind, {seconds} FROM moments WHERE received_at >= ?
-                                           AND received_at < ? AND {seconds} IS NOT NULL""", window):
-        if kind in SERVER_KINDS:
-            durations[(harness or "unknown", kind)].append(s * 1000)
+            if cue_status == "ok" and cue_ms is not None:
+                c["ms"].append(cue_ms)
+        if dur is not None and kind in SERVER_KINDS:
+            durations[(h, kind)].append(dur * 1000)
+        if row_status == "over_budget":
+            over_budget[(h, kind)] += 1
     m.server = {k: (nearest_rank(v, 0.5), nearest_rank(v, 0.9), max(v)) for k, v in durations.items()}
-    m.over_budget = Counter((h or "unknown", kind) for h, kind in db.execute(
-        "SELECT harness, kind FROM moments WHERE status = 'over_budget' AND received_at >= ? AND received_at < ?",
-        window))
+    m.over_budget = over_budget
     if "settled_at" in _columns(db, "deliveries"):
         for harness, unconfirmed, served in db.execute(
                 """SELECT harness, sum(stage != 'settled'), count(*) FROM deliveries WHERE status = 200
@@ -121,11 +180,28 @@ def _serving(db: sqlite3.Connection, m: Measures) -> None:
             m.replies[harness] = (unconfirmed, served)
 
 
-def _observed(db: sqlite3.Connection, ledger: sqlite3.Connection, m: Measures) -> None:
+def _observed(db: sqlite3.Connection, ledger: sqlite3.Connection, m: Measures,
+              sources: dict[tuple[str, str], tuple[float, bool, bool]] | None = None) -> None:
     start, end = m.start - OBSERVER_LAG, m.end - OBSERVER_LAG
-    spans = {(h, s): (a, b) for h, s, a, b in db.execute(
-        "SELECT harness, session, min(received_at), max(received_at) FROM moments WHERE session IS NOT NULL"
-        " GROUP BY harness, session")}
+    try:
+        if sources is None:
+            sources = _load_sources(ledger)
+        events = ledger.execute(
+            """SELECT id, session_key, family, native_id, ts FROM events WHERE ts >= ? AND ts < ?
+               AND family IN ('tool_call', 'tool_result')""", (start, end)).fetchall()
+    except sqlite3.Error as exc:
+        raise ObserverError(str(exc)) from exc
+    event_sessions = sorted({key.partition(":")[2] for _, key, _, _, _ in events if key.partition(":")[2]})
+    spans: dict[tuple[str, str], tuple[float, float]] = {}
+    for i in range(0, len(event_sessions), 500):
+        chunk = event_sessions[i:i + 500]
+        placeholders = ",".join("?" * len(chunk))
+        for h, s, a, b in db.execute(
+            f"SELECT harness, session, min(received_at), max(received_at) FROM moments"
+            f" WHERE session IN ({placeholders}) GROUP BY harness, session",
+            chunk,
+        ):
+            spans[(h, s)] = (a, b)
     last = {(h, s): b for h, s, b in db.execute(
         """SELECT harness, session, max(received_at) FROM moments WHERE session IS NOT NULL AND received_at >= ?
            AND received_at < ? GROUP BY harness, session""", (start, end))}
@@ -136,23 +212,6 @@ def _observed(db: sqlite3.Connection, ledger: sqlite3.Connection, m: Measures) -
         pre[(h, s, call)].add(status)
     m.idless = db.execute("""SELECT count(*) FROM moments WHERE status = 'over_budget' AND tool_use_id IS NULL
                              AND received_at >= ? AND received_at < ?""", (start, end)).fetchone()[0]
-    try:
-        # OpenCode fingerprints a session snapshot and leaves read_offset at zero.
-        # Even a partial database read updates imported_at/sha256, so recorded
-        # import errors must also exclude it. Do not infer completeness from size.
-        sources = {(h, s): (imported, tail, incomplete) for h, s, imported, tail, incomplete in ledger.execute(
-            """SELECT harness, session_id, min(imported_at),
-                      max(harness != 'opencode' AND read_offset < size_bytes),
-                      max(harness = 'opencode' AND (sha256 = '' OR EXISTS (
-                          SELECT 1 FROM import_errors e WHERE e.harness = sources.harness
-                          AND (e.source_path = sources.path OR
-                               e.source_path = substr(sources.path, 1, instr(sources.path, '#') - 1)))))
-               FROM sources WHERE session_id IS NOT NULL GROUP BY harness, session_id""")}
-        events = ledger.execute(
-            """SELECT id, session_key, family, native_id, ts FROM events WHERE ts >= ? AND ts < ?
-               AND family IN ('tool_call', 'tool_result')""", (start, end)).fetchall()
-    except sqlite3.Error as exc:
-        raise ObserverError(str(exc)) from exc
     m.excluded["sourceless"] = sum(1 for key in last if key not in sources)
     stale = set()
 
@@ -197,6 +256,7 @@ def rates(m: Measures) -> dict:
         out[("cue/unavailable", label)] = (c["unavailable"], c["scored"], c["ids"]["unavailable"])
         out[("cue/timeout", label)] = (c["timeout"], available, c["ids"]["timeout"])
         out[("cue/lost", label)] = (c["lost"], available, c["ids"]["lost"])
+        out[("cue/rejected", label)] = (c["rejected"], available, c["ids"]["rejected"])
     for harness, o in m.observer.items():
         out[("moment/unlogged", harness)] = (o["gap"], o["judged"], o["ids"])
     return out
@@ -261,8 +321,9 @@ def render(current: Measures, previous: Measures) -> list[str]:
         label = f"{harness} {KINDS[kind]}"
         lines.append(
             f"Cue {label}: scored {c['scored']}, unavailable {_rate(c['unavailable'], c['scored'])}, available"
-            f" {available}, timeout {_rate(c['timeout'], available)}, lost {_rate(c['lost'], available)}, ok"
-            f" {c['ok']}{other}; {rt}; {_previous(['cue/unavailable', 'cue/timeout', 'cue/lost'], label, before, cue_why)}")
+            f" {available}, timeout {_rate(c['timeout'], available)}, lost {_rate(c['lost'], available)},"
+            f" rejected {_rate(c['rejected'], available)}, ok"
+            f" {c['ok']}{other}; {rt}; {_previous(['cue/unavailable', 'cue/timeout', 'cue/lost', 'cue/rejected'], label, before, cue_why)}")
     if current.cue:
         lines.append("Round trips are over ok rows only, so they understate the slow tail.")
     for (harness, kind), (p50, p90, top) in sorted(current.server.items()):

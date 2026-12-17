@@ -208,8 +208,7 @@ def _health(ns, base: Path) -> int:
     result = health.measure(db, start, end, cfg["expected_harnesses"], now)
     if not result.unreadable:
         try:
-            current = measures.measure(db, ns.observer_db, start, end)
-            previous = measures.measure(db, ns.observer_db, 2 * start - end, start)
+            current, previous = measures.measure_pair(db, ns.observer_db, start, end)
         except measures.ObserverError as exc:
             print(health.report(result, cfg["expected_harnesses"], cfg["machine"]))
             print(f"contextmd-serve health: Agent Observer's ledger is unreadable: {exc}")

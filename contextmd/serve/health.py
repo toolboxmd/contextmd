@@ -49,7 +49,8 @@ OWNERS = {
     **{f"moment/{s}": CONTEXTMD for s in ("bad_event", "bad_request", "oversize", "unauthorized", "bad_config")},
     **{f"moment/{s}": CHROMERIA for s in ("unjoined", "ambiguous", "unmapped")},
     **{f"candidate/{o}": CHROMERIA for o in FILED_OUTCOMES},
-    "cue/timeout": CHROMERIA, "cue/lost": CHROMERIA, "cue/unavailable": CONTEXTMD, "moment/unlogged": CONTEXTMD,
+    "cue/timeout": CHROMERIA, "cue/lost": CHROMERIA, "cue/unavailable": CONTEXTMD, "cue/rejected": CONTEXTMD,
+    "moment/unlogged": CONTEXTMD,
 }
 CONFIG = "~/.config/contextmd/health.json"
 STATE = "~/.local/state/contextmd/health.json"
@@ -87,10 +88,29 @@ def measure(db_path: Path, start: float, end: float, expected: list[str], now: f
         db = sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)
         try:
             beat = db.execute("SELECT max(at) FROM heartbeats").fetchone()[0]
-            moments = db.execute("SELECT id, harness, kind, status, status = 'unjoined' AND NOT EXISTS (SELECT 1"
-                                 " FROM moments j WHERE j.harness = m.harness AND j.session = m.session AND"
-                                 " j.run_id IS NOT NULL) FROM moments m WHERE received_at >= ? AND received_at < ?",
-                                 (start, end)).fetchall()
+            raw_moments = db.execute(
+                "SELECT id, harness, kind, status, session, run_id FROM moments"
+                " WHERE received_at >= ? AND received_at < ?",
+                (start, end),
+            ).fetchall()
+            joined = {(h, s) for _, h, _, _, s, r in raw_moments if h is not None and s is not None and r is not None}
+            unjoined_sessions = sorted({
+                s for _, h, _, st, s, _ in raw_moments
+                if st == "unjoined" and h is not None and s is not None and (h, s) not in joined
+            })
+            for i in range(0, len(unjoined_sessions), 500):
+                chunk = unjoined_sessions[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                for h, s in db.execute(
+                    f"SELECT DISTINCT harness, session FROM moments WHERE run_id IS NOT NULL"
+                    f" AND harness IS NOT NULL AND session IN ({placeholders})",
+                    chunk,
+                ):
+                    joined.add((h, s))
+            moments = [
+                (mid, h, kind, st, st == "unjoined" and (h is None or s is None or (h, s) not in joined))
+                for mid, h, kind, st, s, _ in raw_moments
+            ]
             outcomes = db.execute("""SELECT c.id, m.harness, c.outcome FROM candidates c JOIN moments m
                                      ON m.id = c.moment_id WHERE m.received_at >= ? AND m.received_at < ?""",
                                   (start, end)).fetchall()

@@ -246,7 +246,7 @@ the credential's expiry. `bin/contextmd-serve log --base ~/.t3 [--session ID]`
 prints the serving log as JSON lines: per moment its run, epoch and status,
 per entry its outcome. It never holds prompt, command or result text. Each
 moment also records Cue's status (`ok`, `started`, `not_called`, `timeout`,
-`connect_failed`, `overload`, `lost`, `error`), the adapter, the round trip
+`connect_failed`, `overload`, `lost`, `rejected`, `error`), the adapter, the round trip
 (`cue_ms`) and how long the moment waited for it (`cue_wait_ms`); each Cue
 candidate records its score and an outcome such as `below_threshold`,
 `holdout` or `injected`.
@@ -308,7 +308,7 @@ repository that owns it. It reads only stored values, read-only:
 - **Cue, per harness and moment kind (#57).** For user messages, tool
   results and tool failures with a Cue status: *unavailable*
   (`not_called` or `connect_failed`) over all scored moments, then
-  *timeout* and *lost* over the available ones, and the p50/p90 round trip
+  *timeout*, *lost* and *rejected* over the available ones, and the p50/p90 round trip
   of `ok` rows. Round trips leave out timeouts, so they understate the slow
   tail.
 - **Server time and budget cuts.** p50/p90/max of the server's own time per
@@ -328,8 +328,8 @@ repository that owns it. It reads only stored values, read-only:
 A Cue or tool-call rate is marked `*` at 10 or more events over 2%. It files
 only when it got worse than the window of equal length just before: it
 crossed 2%, or rose 5 points. Each harness and kind is judged on its own.
-`cue/timeout` and `cue/lost` file in toolboxmd/chromeria, `cue/unavailable`
-and `moment/unlogged` here.
+`cue/timeout` and `cue/lost` file in toolboxmd/chromeria, `cue/unavailable`,
+`cue/rejected` and `moment/unlogged` here.
 
 Each Issue carries a `ContextMD-Class:` line. A later window adds a comment.
 Each post is identified by machine, class and window, so the same

@@ -10,16 +10,111 @@ fires at or above the variant's own held-out val threshold. Needs torch, transfo
 
 from __future__ import annotations
 
-import torch
+import ctypes
+import importlib.util
+import sys
+from collections import OrderedDict
+from pathlib import Path
+
+CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC = 4
+MAX_DOC_CACHE = 2048
+_CUDA_BLOCKING_SYNC_SET = False
+
+
+def _cudart_candidates() -> list[str | None]:
+    """Candidate libcudart paths/sonames, checking venv wheel libs before system defaults."""
+    candidates: list[str | None] = []
+    for pkg in ("nvidia.cuda_runtime", "torch"):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except (ImportError, ValueError):
+            spec = None
+        if not spec:
+            continue
+        roots = list(spec.submodule_search_locations or [])
+        if spec.origin:
+            roots.append(str(Path(spec.origin).parent))
+        for root in roots:
+            lib_dir = Path(root) / "lib"
+            if lib_dir.is_dir():
+                for path in sorted(lib_dir.glob("libcudart.so*")):
+                    s = str(path)
+                    if s not in candidates:
+                        candidates.append(s)
+    for name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11", None):
+        if name not in candidates:
+            candidates.append(name)
+    return candidates
+
+
+def configure_cuda_blocking_sync(platform: str | None = None, loader=ctypes.CDLL,
+                                 candidates: list[str | None] | None = None) -> bool:
+    """Set ``cudaDeviceScheduleBlockingSync`` before CUDA context creation to prevent CPU spin-wait."""
+    plat = sys.platform if platform is None else platform
+    if not plat.startswith("linux"):
+        return False
+    for target in (_cudart_candidates() if candidates is None else candidates):
+        try:
+            lib = loader(target)
+            fn = getattr(lib, "cudaSetDeviceFlags", None)
+            if fn is None:
+                continue
+            if hasattr(fn, "argtypes"):
+                fn.argtypes = [ctypes.c_uint]
+                fn.restype = ctypes.c_int
+            if fn(CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC) == 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+# Must run before importing/initializing CUDA so the primary context uses blocking sync.
+_CUDA_BLOCKING_SYNC_SET = configure_cuda_blocking_sync()
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - allows CPU-only hosts/tests to import helpers
+    torch = None  # type: ignore[assignment]
 
 MODELS = {"qwen3-4b": ("Qwen/Qwen3-Reranker-4B", "22e683669bc0f0bd69640a1354a6d0aebcfeede5")}
 MAX_WINDOW_TOKENS = 6144  # newest window tokens kept; the current message is last
 MAX_TOKENS = 12288  # one packed sequence
 
 
+class _DocCache:
+    """Bounded LRU cache mapping Cue doc strings to encoded token lists."""
+
+    def __init__(self, max_size: int = MAX_DOC_CACHE):
+        self.max_size = max(1, int(max_size))
+        self._items: OrderedDict[str, list[int]] = OrderedDict()
+
+    def get_or_encode(self, text: str, encode) -> list[int]:
+        toks = self._items.get(text)
+        if toks is not None:
+            self._items.move_to_end(text)
+            return toks
+        toks = encode(text)
+        self._items[text] = toks
+        if len(self._items) > self.max_size:
+            self._items.popitem(last=False)
+        return toks
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._items
+
+
 class Scorer:
     def __init__(self, model: str, instruction: str, adapter: str | None, quant: str = "none",
-                 compile: bool = False):
+                 compile: bool = False, max_doc_cache: int = MAX_DOC_CACHE):
+        global _CUDA_BLOCKING_SYNC_SET
+        if torch is None:
+            raise ImportError("torch is required to run Scorer")
+        if not _CUDA_BLOCKING_SYNC_SET and not torch.cuda.is_initialized():
+            _CUDA_BLOCKING_SYNC_SET = configure_cuda_blocking_sync()
         from transformers import AutoModelForCausalLM, AutoTokenizer
         mid, rev = MODELS[model]
         self.tok = AutoTokenizer.from_pretrained(mid, revision=rev)
@@ -47,12 +142,10 @@ class Scorer:
         self.head = enc(f"<Instruct>: {instruction}\n<Query>: ")
         self.suf = enc("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
         self.yes, self.no = self.tok.convert_tokens_to_ids("yes"), self.tok.convert_tokens_to_ids("no")
-        self._docs: dict[str, list[int]] = {}
+        self._docs = _DocCache(max_doc_cache)
 
     def doc(self, text):
-        if text not in self._docs:
-            self._docs[text] = self.enc(f"\n<Document>: {text}") + self.suf
-        return self._docs[text]
+        return self._docs.get_or_encode(text, lambda t: self.enc(f"\n<Document>: {t}") + self.suf)
 
     def prefix(self, window):
         """The prefix tokens and whether the window was cut from its oldest end."""
@@ -65,41 +158,58 @@ class Scorer:
     def packed(self, pre, docs):
         sufs = [self.doc(d) for d in docs]
         P = len(pre)
-        ids = torch.tensor(pre + [t for s in sufs for t in s], device="cuda").unsqueeze(0)
+        flat_ids = list(pre)
+        flat_pos = list(range(P))
+        flat_blk = [-1] * P
+        last_idx = []
+        offset = P
+        for k, s in enumerate(sufs):
+            n = len(s)
+            flat_ids.extend(s)
+            flat_pos.extend(range(P, P + n))
+            flat_blk.extend([k] * n)
+            offset += n
+            last_idx.append(offset - 1)
+        ids = torch.tensor(flat_ids, dtype=torch.long, device="cuda").unsqueeze(0)
         T = ids.shape[1]
-        pos = torch.cat([torch.arange(P)] + [torch.arange(P, P + len(s)) for s in sufs]).to("cuda").unsqueeze(0)
-        blk = torch.cat([torch.full((P,), -1)] + [torch.full((len(s),), k) for k, s in enumerate(sufs)]).to("cuda")
+        pos = torch.tensor(flat_pos, dtype=torch.long, device="cuda").unsqueeze(0)
+        blk = torch.tensor(flat_blk, dtype=torch.int32, device="cuda")
         q = torch.arange(T, device="cuda")
-        allow = (q.unsqueeze(0) <= q.unsqueeze(1)) & ((blk.unsqueeze(0) == -1) | (blk.unsqueeze(0) == blk.unsqueeze(1)))
+        allow = q.unsqueeze(0) <= q.unsqueeze(1)
+        same = blk.unsqueeze(0) == blk.unsqueeze(1)
+        same |= blk.unsqueeze(0) == -1
+        allow &= same
+        del same, blk, q
         dt = torch.bfloat16
-        mask = torch.zeros(1, 1, T, T, dtype=dt, device="cuda").masked_fill_(~allow, torch.finfo(dt).min)
-        last = torch.tensor([P + sum(len(s) for s in sufs[:k + 1]) - 1 for k in range(len(sufs))], device="cuda")
+        mask = torch.full((1, 1, T, T), torch.finfo(dt).min, dtype=dt, device="cuda")
+        mask.masked_fill_(allow, 0)
+        del allow
+        last = torch.tensor(last_idx, dtype=torch.long, device="cuda")
         h = self.causal.model(input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=False).last_hidden_state
         w = self.causal.lm_head.weight[[self.yes, self.no]]
         lg = torch.nn.functional.linear(h[0, last], w).float()
         return lg[:, 0] - lg[:, 1]
 
-    @torch.inference_mode()
     def score(self, window: str, docs: list[str]) -> tuple[list[float], dict]:
         """One score per doc, plus the input sizes for the log."""
-        pre, cut = self.prefix(window)
-        room = MAX_TOKENS - len(pre)
-        chunks, cur, n = [], [], 0
-        for j, d in enumerate(docs):
-            s = len(self.doc(d))
-            if s > room:
-                raise ValueError(f"entry {j} of {s} tokens does not fit after a {len(pre)}-token prefix")
-            if cur and n + s > room:
+        with torch.inference_mode():
+            pre, cut = self.prefix(window)
+            room = MAX_TOKENS - len(pre)
+            chunks, cur, n = [], [], 0
+            for j, d in enumerate(docs):
+                s = len(self.doc(d))
+                if s > room:
+                    raise ValueError(f"entry {j} of {s} tokens does not fit after a {len(pre)}-token prefix")
+                if cur and n + s > room:
+                    chunks.append(cur)
+                    cur, n = [], 0
+                cur.append(j)
+                n += s
+            if cur:
                 chunks.append(cur)
-                cur, n = [], 0
-            cur.append(j)
-            n += s
-        if cur:
-            chunks.append(cur)
-        out: list[float] = [0.0] * len(docs)
-        for c in chunks:
-            for j, s in zip(c, self.packed(pre, [docs[j] for j in c]).tolist()):
-                out[j] = s
-        torch.cuda.synchronize()
-        return out, {"window_tokens": len(pre) - len(self.pre) - len(self.head), "window_cut": cut,
-                     "sequences": len(chunks)}
+            out: list[float] = [0.0] * len(docs)
+            for c in chunks:
+                for j, s in zip(c, self.packed(pre, [docs[j] for j in c]).tolist()):
+                    out[j] = s
+            return out, {"window_tokens": len(pre) - len(self.pre) - len(self.head), "window_cut": cut,
+                         "sequences": len(chunks)}
