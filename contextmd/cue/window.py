@@ -136,7 +136,7 @@ def prev_at(it, i):
     return sum(j < e for j in u) if e >= 0 else len(u)
 
 
-def build(it, i):
+def build(it, i, budget=BUDGET):
     """The window fields at user message ``it[i]`` (``windows_v2.build`` without the labeler-only ``after``)."""
     users = [x[1] for x in it[:i] if x[0] == "user" and not RELAY.match(x[1])][-2:]
     k = i - 1
@@ -176,7 +176,7 @@ def build(it, i):
     for floors in ({"user": 300, "relay": 300, "agent": 300, "prev": 1500, "plan": 1500, "cur": KEEP_CUR},
                    {"user": 0, "relay": 0, "agent": 0, "prev": 0, "plan": 0, "cur": KEEP_CUR}):
         for x in order:
-            need = sum(len(y.text) for y in segs) - BUDGET
+            need = sum(len(y.text) for y in segs) - budget
             if need <= 0:
                 break
             x.shrink(need, floors[x.kind])
@@ -223,7 +223,7 @@ def window(items, kind="user_message", call=None, output=None):
     if kind not in ("pre_tool", "tool_result", "tool_failure"):
         return text
     work = "\n".join(t if k == "asst" else f"Tool call: {t}" for k, t in items[i + 1:])
-    parts = [text]
+    parts = []
     if work:
         parts.append(f"## AGENT'S WORK THIS TURN (latest last)\n\n{tail(work, WORK_CHARS)}")
     if call and kind == "pre_tool":
@@ -231,4 +231,14 @@ def window(items, kind="user_message", call=None, output=None):
     if call and kind == "tool_failure":
         parts.append(f"## TOOL CALL THAT FAILED\n\n{head(call, CALL_CHARS)}\n\nEnd of its output:\n"
                      f"{tail(output or '', OUTPUT_CHARS)}")
-    return "\n\n".join(parts)
+    if not parts:
+        return text
+    appendix = "\n\n" + "\n\n".join(parts)
+    available = BUDGET - len(appendix)
+    if len(text) > available:
+        fields = build(items[:i + 1], i, max(KEEP_CUR, BUDGET - (len(text) - BUDGET) - len(appendix)))
+        text = render(fields)
+        if len(text) > available:
+            # A large number of section headings can exceed the remaining budget.
+            text = render(build([items[i]], 0, available - 100))
+    return text + appendix

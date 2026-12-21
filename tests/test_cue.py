@@ -18,6 +18,19 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_tool_windows_fit_total_budget(self):
+        items = [("user", "old " * 4000), ("asst", "history " * 2000),
+                 ("user", "current request"), ("asst", "w" * W.WORK_CHARS)]
+        for kind in ("pre_tool", "tool_failure"):
+            with self.subTest(kind=kind):
+                got = W.window(items, kind, call="c" * W.CALL_CHARS, output="e" * W.OUTPUT_CHARS)
+                self.assertLessEqual(len(got), W.BUDGET)
+                self.assertIn("current request", got)
+                self.assertIn("w" * W.WORK_CHARS, got)
+                self.assertIn("c" * W.CALL_CHARS, got)
+                if kind == "tool_failure":
+                    self.assertIn("e" * W.OUTPUT_CHARS, got)
+
     def test_message_window_matches_the_trained_layout(self):
         items = [("user", "Fix the bug"), ("tool", "Bash: pytest"), ("asst", "Done."), ("user", "Now open the PR")]
         self.assertEqual(
