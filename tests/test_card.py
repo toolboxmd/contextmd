@@ -84,6 +84,10 @@ class CardTest(unittest.TestCase):
         self.log.db.execute("UPDATE claims SET version = ? WHERE candidate_id = ?", (self.v1, n))
         self.log.db.execute("UPDATE moments SET owners_json = ? WHERE id = ?",
                             (json.dumps({str(self.store): self.head}), n))
+        self.log.db.execute("INSERT INTO deliveries (delivery, harness, moment_id, stage, status, body, created_at,"
+                            " expires_at) VALUES (?, 'claude', ?, 'settled', 200, ?, 0, 0)",
+                            (f"d{n}", n, json.dumps({"hookSpecificOutput": {
+                                "additionalContext": ENTRY_V1.split("---")[-1].strip()}})))
         self.log.db.commit()
         return n, tool
 
@@ -153,11 +157,32 @@ class CardTest(unittest.TestCase):
         n = self.window_case()
         card = json.loads(self.card(n, "--json").stdout)
         self.assertEqual(card["candidate"], n)
-        self.assertEqual(card["rule"]["source"], "store_history")
+        self.assertEqual(card["rule"]["source"], "reply")
+        self.assertEqual(card["reference"]["source"], "store_history")
         self.assertEqual(card["window"]["end"], "next_message")
         self.assertEqual([e["id"] for e in card["events"]], [500, 502, 503, "u2"])
         self.assertEqual(card["events"][0]["role"], "trigger")
         self.assertIsNone(card["no_evidence"])
+
+    def test_pointer_delivery_is_distinct_from_the_full_entry(self):
+        import hashlib
+        long_entry = ENTRY_V1 + "Repository only. " * 120
+        (self.store / "elon-method.md").write_text(long_entry)
+        self.v1 = hashlib.sha256(long_entry.encode()).hexdigest()[:12]
+        n = self.window_case()
+        body = json.dumps({"hookSpecificOutput": {"additionalContext": "Read /tmp/rule"}})
+        self.log.db.execute("UPDATE deliveries SET body = ?", (body,))
+        self.log.db.commit()
+        card = json.loads(self.card(n, "--json").stdout)
+        self.assertEqual(card["rule"]["body"], body)
+        self.assertEqual(card["rule"]["text"], "Read /tmp/rule")
+        self.assertIn("Repository only", card["reference"]["text"])
+        text = self.card(n).stdout
+        self.assertIn("Read /tmp/rule", text)
+        self.assertNotIn("Repository only", text)
+        self.log.db.execute("UPDATE deliveries SET body = NULL")
+        self.log.db.commit()
+        self.assertEqual(json.loads(self.card(n, "--json").stdout)["no_evidence"], "rule_text")
 
     def test_a_window_cut_at_the_cap_withholds_only_no_governed_action(self):
         from contextmd.serve import card
@@ -195,6 +220,7 @@ class CardTest(unittest.TestCase):
     def test_rule_text_falls_back_to_the_deny_text_then_says_unavailable(self):
         n, tool = self.served(seam="deny", kind="pre_tool", checked="shown", lift="read")
         self.log.db.execute("UPDATE moments SET owners_json = '{}' WHERE id = ?", (n,))
+        self.log.db.execute("UPDATE deliveries SET body = NULL")
         self.log.db.execute("UPDATE claims SET probe = 'AgentsMD: apply the Elon method.' WHERE candidate_id = ?", (n,))
         self.log.db.commit()
         self.event(500, "tool_call", 1000.0, native_id=tool, input={"command": "gh issue create"})
@@ -211,9 +237,7 @@ class CardTest(unittest.TestCase):
         body = {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
                 "ContextMD, the user's own rule store, applies this rule from the user here:\n\n"
                 "AgentsMD: apply the Elon method before creating an Issue or PR."}}
-        self.log.db.execute("INSERT INTO deliveries (delivery, harness, moment_id, stage, status, body, created_at,"
-                            " expires_at) VALUES (?, 'claude', ?, 'settled', 200, ?, 0, 0)",
-                            (f"d{n}", n, json.dumps(body)))
+        self.log.db.execute("UPDATE deliveries SET body = ?", (json.dumps(body),))
         self.log.db.commit()
         self.event(500, "tool_call", 999.0, native_id=tool, input={"command": "gh issue create"})
         rule = json.loads(self.card(n, "--json").stdout)["rule"]

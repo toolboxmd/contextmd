@@ -79,7 +79,7 @@ flowchart TB
         RL["Search: BM25 and vectors over cards"]
         %% RL: #14
         CU["Cue: trained model reads situation text"]
-        %% CU: #13 #4 PR #36 toolboxmd/chromeria PR #227
+        %% CU: #101 #13 #4 PR #36 toolboxmd/chromeria PR #227
         DB["Decide and budget: dedupe, byte cap, once per epoch"]
         %% DB: #3 #11
         IN["Inject into agent, log and receipt"]
@@ -111,7 +111,7 @@ flowchart TB
         SR["Serve evidence report"]
         %% SR: PR #38 PR #75 #15
         SC["Serve card and label prompt"]
-        %% SC: PR #45 PR #75 #15
+        %% SC: #101 PR #45 PR #75 #15
         LJ["Outcome labels: irrelevant / wrong / followed / ignored / no governed action"]
         %% LJ: #15
         D["Join serving misses to capture"]

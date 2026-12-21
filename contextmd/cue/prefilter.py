@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 import threading
+import unicodedata
 from collections import OrderedDict
 
 DEFAULT_TOP_K = 16
@@ -25,7 +26,7 @@ _CONTEXT_SECTION_WEIGHT = 1.0
 
 _NOT_CLAUSE = re.compile(r"(?:^|[.\n;]\s*)Not:\s", re.IGNORECASE)
 _CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
-_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_TOKEN_RE = re.compile(r"[^\W_]{2,}")
 _SECTION_RE = re.compile(r"^## ([^\n]+)$", re.MULTILINE)
 
 _CURRENT_SECTIONS = frozenset({
@@ -71,7 +72,7 @@ def _stem(tok: str) -> str:
 
 def tokenize(text: str) -> list[str]:
     """Extract normalized lexical terms from prose or code identifiers."""
-    split = _CAMEL_BOUNDARY.sub(r"\1 \2", text).lower()
+    split = _CAMEL_BOUNDARY.sub(r"\1 \2", unicodedata.normalize("NFC", text)).casefold()
     out = []
     for raw in _TOKEN_RE.findall(split):
         if raw in _STOP_WORDS:
@@ -154,8 +155,16 @@ class Prefilter:
         with self._lock:
             return len(self._docs)
 
-    def select(self, window: str, docs: list[str], top_k: int = DEFAULT_TOP_K) -> list[int]:
-        """Return indices (in original order) of the top ``top_k`` candidate docs."""
+    def select(self, window: str, docs: list[str], top_k: int = DEFAULT_TOP_K, *,
+               pinned: set[int] | None = None) -> list[int]:
+        """Keep pins plus the top K other docs, in input order."""
+        if not pinned or top_k <= 0:
+            return self._rank(window, docs, top_k)
+        others = [i for i in range(len(docs)) if i not in pinned]
+        selected = self._rank(window, [docs[i] for i in others], top_k)
+        return sorted(pinned.union(others[i] for i in selected))
+
+    def _rank(self, window: str, docs: list[str], top_k: int) -> list[int]:
         n = len(docs)
         if top_k <= 0 or n <= top_k:
             return list(range(n))
@@ -202,6 +211,7 @@ class Prefilter:
 _DEFAULT = Prefilter()
 
 
-def select(window: str, docs: list[str], top_k: int = DEFAULT_TOP_K) -> list[int]:
+def select(window: str, docs: list[str], top_k: int = DEFAULT_TOP_K, *,
+           pinned: set[int] | None = None) -> list[int]:
     """Select the top-K candidate doc indices using the shared bounded-cache pre-filter."""
-    return _DEFAULT.select(window, docs, top_k=top_k)
+    return _DEFAULT.select(window, docs, top_k=top_k, pinned=pinned)

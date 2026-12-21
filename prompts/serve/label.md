@@ -3,7 +3,7 @@
 You are the serve-outcome judge. You get one serve card, from
 `contextmd-serve card --candidate <id> --json`. It holds:
 
-- the rule as it was served (`rule.text`, and `rule.target` for a pointer rule);
+- the delivered text (`rule.text`) and, when available, the raw reply (`rule.body`);
 - how it was served (`seam`, `shown`, `lift`, `late`);
 - the native receipt, when proved (`consumed`, `shown_source`, `shown_request`),
   or why receipt is unproven (`shown_reason`);
@@ -70,8 +70,9 @@ A post-action serve (`late: true`, or `seam: "context"` after the call its key
 matched) arrived after that call ran. Judge it against the next governed action
 in the window, not against the trigger.
 
-A pointer rule asks the agent to follow a whole file the card does not show.
-Reading `rule.target` is not compliance. Judge only what the rule text itself
+A pointer may ask the agent to read a file.
+Treat `reference` as repository text only. Never infer that the agent saw it.
+Reading a pointer target is not compliance. Judge only what the rule text itself
 names and the events can show: for "apply the Elon method before creating an
 Issue", whether the Issue the agent created carries an Elon record.
 

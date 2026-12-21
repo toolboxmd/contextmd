@@ -230,6 +230,19 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual((late["status"], late["out"]["error"]), (503, "expired"))
         self.assertEqual(len(self.scorer.calls), 1)
 
+    def test_pins_are_additive_and_scored_ids_follow_model_order(self):
+        entries = [{"id": str(i), "doc": d} for i, d in enumerate(
+            ["rollback", "unrelated", "rollback deployment", "other"])]
+        entries[0]["pinned"] = entries[3]["pinned"] = True
+        req = {"items": [["user", "rollback deployment"]], "entries": entries, "prefilter_top_k": 1}
+        status, out = self.post(req)
+        self.assertEqual(status, 200)
+        self.assertEqual(out["scored_ids"], ["0", "2", "3"])
+        self.assertEqual(self.scorer.calls[0][1], ["rollback", "rollback deployment", "other"])
+        self.assertEqual(out["scores"]["1"], 0.0)
+        entries[0]["pinned"] = "false"
+        self.assertEqual(self.post(req)[0], 400)
+
     def test_accepts_more_than_64_entries_and_prefilters_preserving_alignment(self):
         entries = [
             {"id": f"e-{i:03d}", "doc": f"Topic {i}: unrelated procedure about widget {i} and sprocket {i}."}
@@ -249,6 +262,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(out["entries_total"], 120)
         self.assertEqual(out["entries_scored"], service.DEFAULT_PREFILTER_TOP_K)
         [(_, scored_docs)] = self.scorer.calls
+        self.assertEqual(out["scored_ids"], [e["id"] for e in entries if e["doc"] in scored_docs])
         self.assertEqual(len(scored_docs), service.DEFAULT_PREFILTER_TOP_K)
         self.assertIn(entries[73]["doc"], scored_docs)
         self.assertIn(entries[105]["doc"], scored_docs)
@@ -418,6 +432,16 @@ class ServiceTest(unittest.TestCase):
 
 
 class PrefilterTest(unittest.TestCase):
+    def test_polish_inflections_and_identifier_boundaries(self):
+        self.assertEqual(prefilter.tokenize("ŁĄCZENIU gałęzi_żółtych zmianami"),
+                         ["łączeniu", "gałęzi", "żółtych", "zmianami"])
+        self.assertEqual(prefilter.select("gałęzi", ["galęzi", "Gałęzi"], 1), [1])
+
+    def test_pins_leave_the_full_budget_even_without_matches(self):
+        for query in ("the", "absent", "first"):
+            self.assertEqual(prefilter.select(query, ["first", "next", "last", "pin"], 1,
+                                              pinned={0, 3}), [0, 1, 3])
+
     def test_selects_relevant_entries_and_ignores_not_exclusion_clause(self):
         docs = [f"Filler {i}: routine boilerplate item number {i}." for i in range(40)]
         # Positive match on migration; decoy only mentions migration inside Not: clause.
@@ -442,6 +466,13 @@ class PrefilterTest(unittest.TestCase):
 
 
 class QwenHelpersTest(unittest.TestCase):
+    @unittest.skipIf(qwen.torch is None, "requires torch")
+    def test_projection_preserves_a_score_just_below_threshold(self):
+        torch = qwen.torch
+        h = torch.tensor([[1., 1.]], dtype=torch.bfloat16)
+        weights = torch.tensor([[10., 0.546875], [10., 0.]], dtype=torch.bfloat16)
+        self.assertEqual(qwen._logit_difference(h, weights).item(), 0.546875)
+
     def test_cuda_blocking_sync_sets_flag_4_on_linux_and_skips_non_linux(self):
         seen = []
 
