@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.4.1] - 2026-12-21
+
+### Changed
+
+- Bound tool moment windows
+
 ## [1.4.0] - 2026-12-16
 
 ### Added

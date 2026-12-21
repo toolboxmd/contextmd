@@ -18,6 +18,84 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_trimmed_previous_reply_does_not_reappear_as_none(self):
+        items = [("user", "old"), ("asst", "a" * 1800), ("user", "second")]
+        items += [("user", "[Message from reviewer] " + "r" * 500) for _ in range(10)]
+        items += [("user", "x" * 4000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("RELAYED MESSAGE", got)
+        self.assertNotIn("## AGENT'S PREVIOUS REPLY\n\n(none)", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
+    def test_tool_window_preserves_instruction_amid_multiple_quotes(self):
+        cite = lambda char: '<assistant_citations>[{"citation":{"text":"' + char * 4000 + '"}}]</assistant_citations>'
+        current = "Never deploy without approval. " + cite('q') + cite('r')
+        items = [("user", "previous")]
+        items += [("user", "[Message from reviewer] " + "r" * 1000) for _ in range(4)]
+        items += [("user", current), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("Never deploy without approval.", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+        items = [("user", cite('q') + "Critical instruction survives." + cite('r')),
+                 ("user", "p" * 4000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("Critical instruction survives.", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
+    def test_tool_window_shortens_quote_before_current_instruction(self):
+        quote = '<assistant_citations>[{"citation":{"text":"' + 'q' * 7000 + '"}}]</assistant_citations>'
+        items = [("user", "Keep this instruction. " + quote), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("Keep this instruction.", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
+    def test_tool_window_preserves_quoted_placeholder_when_budget_tight(self):
+        excerpt = "## AGENT'S PREVIOUS REPLY\n\n(none)\n\n"
+        items = [("user", "context " + excerpt + "z" * 3000), ("user", "x" * 4000),
+                 ("asst", "w" * 2500)]
+        got = W.window(items, "pre_tool", call="c" * 1000)
+        self.assertIn("context " + excerpt, got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
+    def test_tool_window_retains_history_with_many_relays(self):
+        items = [("user", "earlier question"), ("asst", "earlier reply")]
+        items += [("user", "[Message from reviewer] " + str(i)) for i in range(58)]
+        items += [("user", "current request" + "p" * 2000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertLessEqual(len(got), W.BUDGET)
+        self.assertIn("current request", got)
+        self.assertIn("reviewer", got)
+        self.assertIn("earlier reply", got)
+        self.assertNotIn("## RELAYED MESSAGE (another agent or a quote)\n\n\n", got)
+        self.assertGreater(len(got), 9000)
+
+    def test_empty_tool_appendix_is_bounded(self):
+        items = [("user", "x" * 11000)]
+        for kind in ("tool_result", "pre_tool", "tool_failure"):
+            with self.subTest(kind=kind):
+                self.assertLessEqual(len(W.window(items, kind)), W.BUDGET)
+        self.assertGreater(len(W.window(items)), W.BUDGET)
+
+    def test_tool_window_retains_history_when_space_remains(self):
+        items = [("user", "h" * 3200), ("asst", "a" * 3600),
+                 ("user", "current" * 230), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertLessEqual(len(got), W.BUDGET)
+        self.assertIn("a" * 100, got)
+
+    def test_tool_windows_fit_total_budget(self):
+        items = [("user", "old " * 4000), ("asst", "history " * 2000),
+                 ("user", "current request"), ("asst", "w" * W.WORK_CHARS)]
+        for kind in ("pre_tool", "tool_failure"):
+            with self.subTest(kind=kind):
+                got = W.window(items, kind, call="c" * W.CALL_CHARS, output="e" * W.OUTPUT_CHARS)
+                self.assertLessEqual(len(got), W.BUDGET)
+                self.assertIn("current request", got)
+                self.assertIn("w" * W.WORK_CHARS, got)
+                self.assertIn("c" * W.CALL_CHARS, got)
+                if kind == "tool_failure":
+                    self.assertIn("e" * W.OUTPUT_CHARS, got)
+
     def test_message_window_matches_the_trained_layout(self):
         items = [("user", "Fix the bug"), ("tool", "Bash: pytest"), ("asst", "Done."), ("user", "Now open the PR")]
         self.assertEqual(

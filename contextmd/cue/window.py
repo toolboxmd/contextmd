@@ -13,8 +13,8 @@ with the Cue service and changes only with a retrained adapter (#4).
 
 Items are the thread's messages in time order: ``("user", text)``, ``("asst", text)`` or ``("tool", text)``. A
 message moment scores the window at the last user message. A tool moment (before a call, or a failed call) is
-outside the training data: it scores the same window plus the agent's work since that message, the proposed call
-and, after a failure, the end of its output. The moment kind is logged with every score, so #4 can measure it.
+outside the training data: it scores a bounded window including the agent's work since that message, the proposed
+call and, after a failure, the end of its output. The moment kind is logged with every score, so #4 can measure it.
 """
 
 from __future__ import annotations
@@ -189,6 +189,72 @@ def build(it, i):
     }
 
 
+
+def tool_base(it, i, available):
+    """Render tool context against the actual space left after its appendix."""
+    users = [x[1] for x in it[:i] if x[0] == "user" and not RELAY.match(x[1])][-2:]
+    k = i - 1
+    while k >= 0 and not (it[k][0] == "user" and not RELAY.match(it[k][1])):
+        k -= 1
+    context = []
+    for kind, t in it[k + 1:i]:
+        if kind == "user":
+            context.append(["relay", t])
+        elif kind == "asst":
+            if context and context[-1][0] == "agent":
+                context[-1][1] += "\n" + t
+            else:
+                context.append(["agent", t])
+    e = i - 1
+    while e >= 0 and it[e][0] != "asst":
+        e -= 1
+    s = e
+    while s >= 0 and it[s][0] != "user":
+        s -= 1
+    prev = "\n".join(x[1] for x in it[s + 1:e + 1] if x[0] == "asst")
+    plan, j = [], i + 1
+    while j < len(it) and it[j][0] == "asst":
+        plan.append(it[j][1])
+        j += 1
+    useg = [Seg(u, "user") for u in users]
+    cseg = [Seg(t, kind) for kind, t in context]
+    agents = [c for c in cseg if c.kind == "agent"]
+    if agents:  # the agent's latest reply is the last agent item of the span
+        pseg = agents[-1]
+        pseg.kind = "prev"
+    else:  # the agent wrote nothing since the previous user message: prev precedes it
+        pseg = Seg(prev, "prev")
+    cur = Seg(it[i][1], "cur")
+    order = useg + [c for c in cseg if c is not pseg] + [pseg, cur]
+
+    def rendered():
+        earlier = [u.text for u in useg if u.text]
+        context = [{"kind": "relay" if c.kind == "relay" else "agent", "text": c.text}
+                   for c in cseg if c.text]
+        before_prev = sum(1 for n, u in enumerate(useg) if u.text and n < prev_at(it, i))
+        fields = {"users": earlier + [cur.text], "context": context,
+                  "prev": pseg.text, "prev_at": before_prev}
+        result = render(fields)
+        if not pseg.text and not any(c["kind"] == "agent" for c in context) and (pseg.cut or len(result) > available):
+            sections = [f"## EARLIER USER MESSAGE {n + 1}\n\n{u}" for n, u in enumerate(earlier)]
+            sections.append(f"## USER MESSAGE (current turn)\n\n{cur.text}")
+            for n, c in enumerate(context):
+                heading = "AGENT'S REPLY" if c["kind"] == "agent" else "RELAYED MESSAGE (another agent or a quote)"
+                sections.insert(len(earlier) + n, f"## {heading}\n\n{c['text']}")
+            return "\n\n".join(sections)
+        return result
+
+    for floors in ({"user": 300, "relay": 300, "agent": 300, "prev": 1500, "cur": KEEP_CUR},
+                   {"user": 0, "relay": 0, "agent": 0, "prev": 0, "cur": KEEP_CUR},
+                   {"user": 0, "relay": 0, "agent": 0, "prev": 0, "cur": 0}):
+        for seg in order:
+            need = len(rendered()) - available
+            if need <= 0:
+                return rendered()
+            seg.shrink(need, floors[seg.kind])
+    return rendered()
+
+
 def render(w):
     """judge.py window_text with --windows v3, --context none, --citations raw (no opening, no plan)."""
     users = w["users"]
@@ -219,11 +285,10 @@ def window(items, kind="user_message", call=None, output=None):
     if not users:
         raise NoMessage("no user message")
     i = users[-1]
-    text = render(build(items[:i + 1], i))
     if kind not in ("pre_tool", "tool_result", "tool_failure"):
-        return text
+        return render(build(items[:i + 1], i))
     work = "\n".join(t if k == "asst" else f"Tool call: {t}" for k, t in items[i + 1:])
-    parts = [text]
+    parts = []
     if work:
         parts.append(f"## AGENT'S WORK THIS TURN (latest last)\n\n{tail(work, WORK_CHARS)}")
     if call and kind == "pre_tool":
@@ -231,4 +296,6 @@ def window(items, kind="user_message", call=None, output=None):
     if call and kind == "tool_failure":
         parts.append(f"## TOOL CALL THAT FAILED\n\n{head(call, CALL_CHARS)}\n\nEnd of its output:\n"
                      f"{tail(output or '', OUTPUT_CHARS)}")
-    return "\n\n".join(parts)
+    appendix = "\n\n" + "\n\n".join(parts) if parts else ""
+    available = BUDGET - len(appendix)
+    return tool_base(items[:i + 1], i, available) + appendix
