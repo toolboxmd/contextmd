@@ -18,6 +18,14 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_tool_window_preserves_quoted_placeholder_when_budget_tight(self):
+        excerpt = "## AGENT'S PREVIOUS REPLY\n\n(none)\n\n"
+        items = [("user", "context " + excerpt + "z" * 3000), ("user", "x" * 4000),
+                 ("asst", "w" * 2500)]
+        got = W.window(items, "pre_tool", call="c" * 1000)
+        self.assertIn("context " + excerpt, got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
     def test_tool_window_does_not_overtrim_earlier_quote(self):
         quote = '<assistant_citations>[{"citation":{"text":"' + 'q' * 4000 + '"}}]</assistant_citations>'
         items = [("user", quote), ("user", "p" * 4000), ("asst", "w" * 2500)]

@@ -241,9 +241,13 @@ def tool_base(it, i, available):
         fields = {"users": earlier + [cur.text], "context": context,
                   "prev": pseg.text, "prev_at": before_prev}
         result = render(fields)
-        placeholder = "## AGENT'S PREVIOUS REPLY\n\n(none)\n\n"
-        if not pseg.text and len(result) > available:
-            result = result.replace(placeholder, "", 1)
+        if not pseg.text and not any(c["kind"] == "agent" for c in context) and len(result) > available:
+            sections = [f"## EARLIER USER MESSAGE {n + 1}\n\n{u}" for n, u in enumerate(earlier)]
+            sections.append(f"## USER MESSAGE (current turn)\n\n{cur.text}")
+            for n, c in enumerate(context):
+                heading = "AGENT'S REPLY" if c["kind"] == "agent" else "RELAYED MESSAGE (another agent or a quote)"
+                sections.insert(len(earlier) + n, f"## {heading}\n\n{c['text']}")
+            return "\n\n".join(sections)
         return result
 
     for floors in ({"user": 300, "relay": 300, "agent": 300, "prev": 1500, "cur": KEEP_CUR},
