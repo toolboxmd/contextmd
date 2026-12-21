@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import inspect
 import sys
 from collections import OrderedDict
+from functools import lru_cache
 from pathlib import Path
 
 CUDA_DEVICE_SCHEDULE_BLOCKING_SYNC = 4
@@ -113,9 +115,120 @@ def _logit_difference(hidden, weights):
     return logits[:, 0] - logits[:, 1]
 
 
+BLOCK = 128
+
+
+def _kv_rows(prefix, ends):
+    """KV indices for each query block, ordered, as (partial, full).
+
+    ends are inclusive. A query block touches a contiguous group of suffixes.
+    Union of visibility = prefix plus first touched suffix through the final
+    query. Intersection = complete earlier prefix blocks, plus complete earlier
+    blocks of the same suffix iff the query block lies within a single suffix.
+    Never mark a padded query block full. Work is bounded by the block grid.
+    """
+    from bisect import bisect_left
+    n = ends[-1] + 1
+    if not (0 < prefix <= ends[0] and all(x < y for x, y in zip(ends, ends[1:]))):
+        raise ValueError("invalid packed suffix spans")
+    prefix_blocks = (prefix + BLOCK - 1) // BLOCK
+    for b, lo in enumerate(range(0, n, BLOCK)):
+        hi = min(n, lo + BLOCK)
+        # Blocks through b-1 are causal for every query; b is always partial.
+        if lo < prefix:
+            first = prefix
+            single = False
+        else:
+            i = bisect_left(ends, lo)
+            first = prefix if i == 0 else ends[i-1] + 1
+            single = hi <= ends[i] + 1
+        left = min(prefix_blocks, b + 1)
+        right = max(left, first // BLOCK)
+        if hi - lo < BLOCK:
+            yield list(range(left)) + list(range(right, b + 1)), []
+            continue
+        full_prefix = min(prefix // BLOCK, b)
+        full = list(range(full_prefix))
+        partial = list(range(full_prefix, left))
+        if single:
+            if first == prefix and prefix % BLOCK:
+                # One block can straddle the prefix/first-suffix boundary.
+                full.append(partial.pop())
+            full_start = max(right, (first + BLOCK - 1) // BLOCK)
+            partial.extend(range(right, min(full_start, b)))
+            full.extend(range(full_start, b))
+            partial.append(b)
+        else:
+            partial.extend(range(right, b + 1))
+        yield partial, full
+
+
+def _kv_metadata(prefix, ends):
+    """Two counts vectors and two indices grids, in one contiguous int32 buffer."""
+    from array import array
+    count = (ends[-1] + BLOCK) // BLOCK
+    stride = count * count + count
+    buf = array('i', [0]) * (2 * stride)
+    for i, pair in enumerate(_kv_rows(prefix, ends)):
+        for base, cols in zip((0, stride), pair):
+            buf[base + i] = len(cols)
+            off = base + count + i * count
+            buf[off:off+len(cols)] = array('i', cols)
+    return count, buf
+
+
+def _visibility(owner):
+    # Only a tensor is captured, never a request-specific Python length.
+    def mask_mod(batch, head, q, k):
+        oq, ok = owner[q], owner[k]
+        return (q >= k) & (oq != -2) & ((ok == -1) | (oq == ok))
+    return mask_mod
+
+
+@lru_cache(maxsize=1)
+def _block_options(cls):
+    # Older versions infer padded extents. Newer inference paths can omit
+    # transposing KV metadata into Q metadata for a backward pass.
+    params = inspect.signature(cls.from_kv_blocks).parameters
+    return 'seq_lengths' in params, 'compute_q_blocks' in params
+
+
+def _make_flex(owners, prefix, ends, device="cuda"):
+    from torch.nn.attention.flex_attention import BlockMask
+    count, buf = _kv_metadata(prefix, ends)
+    n = len(owners)
+    owner = torch.tensor(owners + [-2] * (count * BLOCK - n), device=device, dtype=torch.int32)
+    grids = torch.frombuffer(buf, dtype=torch.int32).reshape(2, -1).to(device)
+    def part(i):
+        return (grids[i, :count].view(1, 1, count),
+                grids[i, count:].view(1, 1, count, count))
+    # Pin logical lengths (including unaligned final blocks) on modern PyTorch.
+    logical, skip_backward = _block_options(BlockMask)
+    kwargs = {'seq_lengths': (n, n)} if logical else {}
+    if skip_backward:
+        kwargs['compute_q_blocks'] = False
+    return BlockMask.from_kv_blocks(*part(0), *part(1), BLOCK_SIZE=BLOCK,
+                                    mask_mod=_visibility(owner), **kwargs)
+
+
+def _compile_flex(decoder):
+    # A graph break could otherwise leave attention eager even if the outer
+    # frame compiled. Also reject a disabled compiler or Dynamo cache fallback.
+    def forward(input_ids, position_ids, attention_mask, use_cache):
+        if not torch.compiler.is_compiling():
+            raise RuntimeError("compiled FlexAttention decoder fell back to eager")
+        return decoder(input_ids=input_ids, position_ids=position_ids,
+                       attention_mask=attention_mask, use_cache=use_cache)
+
+    return torch.compile(forward, dynamic=True, fullgraph=True)
+
+
 class Scorer:
     def __init__(self, model: str, instruction: str, adapter: str | None, quant: str = "none",
-                 compile: bool = False, max_doc_cache: int = MAX_DOC_CACHE):
+                 compile: bool = False, max_doc_cache: int = MAX_DOC_CACHE, attention: str = "sdpa"):
+        if attention not in ("sdpa", "flex"):
+            raise ValueError("attention must be sdpa or flex")
+        self.attention = attention
         global _CUDA_BLOCKING_SYNC_SET
         if torch is None:
             raise ImportError("torch is required to run Scorer")
@@ -137,8 +250,11 @@ class Scorer:
         elif quant != "none":
             raise ValueError(f"unknown quant {quant!r}")
         m.eval()
-        if compile:
-            m.model = torch.compile(m.model, dynamic=True)
+        if attention == "flex":
+            m.config._attn_implementation = "flex_attention"
+            self._decoder = _compile_flex(m.model) if compile else m.model
+        else:
+            self._decoder = torch.compile(m.model, dynamic=True) if compile else m.model
         self.causal = m
         enc = lambda s: self.tok.encode(s, add_special_tokens=False)
         self.enc = enc
@@ -179,19 +295,22 @@ class Scorer:
         ids = torch.tensor(flat_ids, dtype=torch.long, device="cuda").unsqueeze(0)
         T = ids.shape[1]
         pos = torch.tensor(flat_pos, dtype=torch.long, device="cuda").unsqueeze(0)
-        blk = torch.tensor(flat_blk, dtype=torch.int32, device="cuda")
-        q = torch.arange(T, device="cuda")
-        allow = q.unsqueeze(0) <= q.unsqueeze(1)
-        same = blk.unsqueeze(0) == blk.unsqueeze(1)
-        same |= blk.unsqueeze(0) == -1
-        allow &= same
-        del same, blk, q
-        dt = torch.bfloat16
-        mask = torch.full((1, 1, T, T), torch.finfo(dt).min, dtype=dt, device="cuda")
-        mask.masked_fill_(allow, 0)
-        del allow
+        if self.attention == "flex":
+            mask = _make_flex(flat_blk, P, last_idx)
+        else:
+            blk = torch.tensor(flat_blk, dtype=torch.int32, device="cuda")
+            q = torch.arange(T, device="cuda")
+            allow = q.unsqueeze(0) <= q.unsqueeze(1)
+            same = blk.unsqueeze(0) == blk.unsqueeze(1)
+            same |= blk.unsqueeze(0) == -1
+            allow &= same
+            del same, blk, q
+            dt = torch.bfloat16
+            mask = torch.full((1, 1, T, T), torch.finfo(dt).min, dtype=dt, device="cuda")
+            mask.masked_fill_(allow, 0)
+            del allow
         last = torch.tensor(last_idx, dtype=torch.long, device="cuda")
-        h = self.causal.model(input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=False).last_hidden_state
+        h = self._decoder(input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=False).last_hidden_state
         w = self.causal.lm_head.weight[[self.yes, self.no]]
         return _logit_difference(h[0, last], w)
 

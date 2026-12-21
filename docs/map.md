@@ -78,7 +78,7 @@ flowchart TB
         %% EK: #3 #11
         RL["Search: BM25 and vectors over cards"]
         %% RL: #14
-        CU["Cue: trained model reads situation text"]
+        CU["Cue: trained model reads situation text with SDPA or FlexAttention (#99)"]
         %% CU: #101 #13 #4 PR #36 toolboxmd/chromeria PR #227
         DB["Decide and budget: dedupe, byte cap, once per epoch"]
         %% DB: #3 #11
