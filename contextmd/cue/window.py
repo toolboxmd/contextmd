@@ -110,7 +110,7 @@ class Seg:
         f = {"user": middle, "relay": head, "agent": tail, "prev": tail, "plan": head, "cur": tail}[self.kind]
         return f(t, self.limit)
 
-    def shrink(self, need, floor, protect_floor=False):
+    def shrink(self, need, floor, protect_floor=False, avoid_overcut=False):
         """Remove up to `need` characters without going below `floor`. Quoted text goes first."""
         before = len(self.text)
         for qcap in (200, 0):
@@ -119,7 +119,9 @@ class Seg:
             if "QUOTED REPLY" in self.text and (self.qcap is None or self.qcap > qcap):
                 previous = self.qcap
                 self.qcap = qcap
-                if protect_floor and len(self.text) < min(before, floor):
+                if (protect_floor and len(self.text) < min(before, floor)) or (
+                    avoid_overcut and before - len(self.text) > need
+                ):
                     self.qcap = previous
                     continue
                 self.cut = True
@@ -183,7 +185,7 @@ def build(it, i, budget=BUDGET, protect_current=False):
             need = sum(len(y.text) for y in segs) - budget
             if need <= 0:
                 break
-            x.shrink(need, floors[x.kind], protect_current and x.kind == "cur")
+            x.shrink(need, floors[x.kind], protect_current and x.kind == "cur", protect_current)
     return {
         "users": [u.text for u in useg] + [cur.text],
         "prev": pseg.text,
@@ -246,7 +248,13 @@ def window(items, kind="user_message", call=None, output=None):
         overhead = len(text) - content_length
         fields = build(items[:i + 1], i, max(KEEP_CUR, available - overhead), protect_current=True)
         text = render(fields)
+        while len(text) > available and fields["context"]:
+            empty = next((n for n, c in enumerate(fields["context"]) if not c["text"]), 0)
+            fields["context"].pop(empty)
+            text = render(fields)
+        while len(text) > available and len(fields["users"]) > 1:
+            fields["users"].pop(0)
+            text = render(fields)
         if len(text) > available:
-            # A large number of section headings can exceed the remaining budget.
             text = render(build([items[i]], 0, available - 100, protect_current=True))
     return text + appendix

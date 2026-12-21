@@ -18,6 +18,24 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_tool_window_does_not_overtrim_earlier_quote(self):
+        quote = '<assistant_citations>[{"citation":{"text":"' + 'q' * 4000 + '"}}]</assistant_citations>'
+        items = [("user", quote), ("user", "p" * 4000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertLessEqual(len(got), W.BUDGET)
+        self.assertGreater(got.count('q'), 200)
+        self.assertLess(W.BUDGET - len(got), 150)
+
+    def test_tool_window_retains_history_with_many_relays(self):
+        items = [("user", "earlier question"), ("asst", "earlier reply")]
+        items += [("user", "[Message from reviewer] " + str(i)) for i in range(58)]
+        items += [("user", "current request" + "p" * 2000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertLessEqual(len(got), W.BUDGET)
+        self.assertIn("current request", got)
+        self.assertIn("reviewer", got)
+        self.assertGreater(len(got), 9000)
+
     def test_tool_windows_preserve_current_quote_floor(self):
         quote = '<assistant_citations>[{"id":"a","citation":{"text":"' + 'q' * 8000 + '"}}]</assistant_citations>'
         items = [("user", quote), ("asst", "w" * 2500)]
