@@ -123,6 +123,21 @@ class Seg:
                     avoid_overcut and before - len(self.text) > need
                 ):
                     self.qcap = previous
+                    if protect_floor:
+                        target = max(min(before, floor), before - need)
+                        low, high = qcap, len(self.raw)
+                        while low < high:
+                            mid = (low + high) // 2
+                            self.qcap = mid
+                            if len(self.text) < target:
+                                low = mid + 1
+                            else:
+                                high = mid
+                        self.qcap = low
+                        if len(self.text) < before:
+                            self.cut = True
+                            break
+                        self.qcap = previous
                     continue
                 self.cut = True
         now = len(self.text)
