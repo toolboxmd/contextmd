@@ -18,10 +18,21 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_trimmed_previous_reply_does_not_reappear_as_none(self):
+        items = [("user", "old"), ("asst", "a" * 1800), ("user", "second")]
+        items += [("user", "[Message from reviewer] " + "r" * 500) for _ in range(10)]
+        items += [("user", "x" * 4000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("RELAYED MESSAGE", got)
+        self.assertNotIn("## AGENT'S PREVIOUS REPLY\n\n(none)", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
     def test_tool_window_preserves_instruction_amid_multiple_quotes(self):
         cite = lambda char: '<assistant_citations>[{"citation":{"text":"' + char * 4000 + '"}}]</assistant_citations>'
         current = "Never deploy without approval. " + cite('q') + cite('r')
-        items = [("user", current), ("asst", "w" * 2500)]
+        items = [("user", "previous")]
+        items += [("user", "[Message from reviewer] " + "r" * 1000) for _ in range(4)]
+        items += [("user", current), ("asst", "w" * 2500)]
         got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
         self.assertIn("Never deploy without approval.", got)
         self.assertLessEqual(len(got), W.BUDGET)
@@ -36,7 +47,6 @@ class WindowTest(unittest.TestCase):
         items = [("user", "Keep this instruction. " + quote), ("asst", "w" * 2500)]
         got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
         self.assertIn("Keep this instruction.", got)
-        self.assertGreaterEqual(got.count("q"), W.KEEP_CUR - 100)
         self.assertLessEqual(len(got), W.BUDGET)
 
     def test_tool_window_preserves_quoted_placeholder_when_budget_tight(self):
@@ -46,14 +56,6 @@ class WindowTest(unittest.TestCase):
         got = W.window(items, "pre_tool", call="c" * 1000)
         self.assertIn("context " + excerpt, got)
         self.assertLessEqual(len(got), W.BUDGET)
-
-    def test_tool_window_does_not_overtrim_earlier_quote(self):
-        quote = '<assistant_citations>[{"citation":{"text":"' + 'q' * 4000 + '"}}]</assistant_citations>'
-        items = [("user", quote), ("user", "p" * 4000), ("asst", "w" * 2500)]
-        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
-        self.assertLessEqual(len(got), W.BUDGET)
-        self.assertGreater(got.count('q'), 200)
-        self.assertLess(W.BUDGET - len(got), 150)
 
     def test_tool_window_retains_history_with_many_relays(self):
         items = [("user", "earlier question"), ("asst", "earlier reply")]
@@ -66,13 +68,6 @@ class WindowTest(unittest.TestCase):
         self.assertIn("earlier reply", got)
         self.assertNotIn("## RELAYED MESSAGE (another agent or a quote)\n\n\n", got)
         self.assertGreater(len(got), 9000)
-
-    def test_tool_windows_preserve_current_quote_floor(self):
-        quote = '<assistant_citations>[{"id":"a","citation":{"text":"' + 'q' * 8000 + '"}}]</assistant_citations>'
-        items = [("user", quote), ("asst", "w" * 2500)]
-        got = W.window(items, "pre_tool", call="c" * 1000)
-        self.assertLessEqual(len(got), W.BUDGET)
-        self.assertGreaterEqual(got.count('q'), W.KEEP_CUR - 100)
 
     def test_empty_tool_appendix_is_bounded(self):
         items = [("user", "x" * 11000)]

@@ -110,39 +110,14 @@ class Seg:
         f = {"user": middle, "relay": head, "agent": tail, "prev": tail, "plan": head, "cur": tail}[self.kind]
         return f(t, self.limit)
 
-    def shrink(self, need, floor, protect_floor=False, avoid_overcut=False):
+    def shrink(self, need, floor):
         """Remove up to `need` characters without going below `floor`. Quoted text goes first."""
         before = len(self.text)
         for qcap in (200, 0):
             if self.kind in ("plan", "prev", "agent") or len(self.text) <= floor or before - len(self.text) >= need:
                 break
             if "QUOTED REPLY" in self.text and (self.qcap is None or self.qcap > qcap):
-                previous = self.qcap
                 self.qcap = qcap
-                if (protect_floor and len(self.text) < min(before, floor)) or (
-                    avoid_overcut and before - len(self.text) > need
-                ):
-                    self.qcap = previous
-                    if avoid_overcut:
-                        target = max(min(before, floor), before - need)
-                        low, high = qcap, len(self.raw)
-                        while low < high:
-                            mid = (low + high) // 2
-                            self.qcap = mid
-                            if len(self.text) < target:
-                                low = mid + 1
-                            else:
-                                high = mid
-                        self.qcap = low
-                        if len(self.text) > target and low > qcap:
-                            self.qcap = low - 1
-                            if len(self.text) < min(before, floor):
-                                self.qcap = low
-                        if len(self.text) < before:
-                            self.cut = True
-                            break
-                        self.qcap = previous
-                    continue
                 self.cut = True
         now = len(self.text)
         left = need - (before - now)
@@ -260,7 +235,7 @@ def tool_base(it, i, available):
         fields = {"users": earlier + [cur.text], "context": context,
                   "prev": pseg.text, "prev_at": before_prev}
         result = render(fields)
-        if not pseg.text and not any(c["kind"] == "agent" for c in context) and len(result) > available:
+        if not pseg.text and not any(c["kind"] == "agent" for c in context) and (pseg.cut or len(result) > available):
             sections = [f"## EARLIER USER MESSAGE {n + 1}\n\n{u}" for n, u in enumerate(earlier)]
             sections.append(f"## USER MESSAGE (current turn)\n\n{cur.text}")
             for n, c in enumerate(context):
@@ -276,7 +251,7 @@ def tool_base(it, i, available):
             need = len(rendered()) - available
             if need <= 0:
                 return rendered()
-            seg.shrink(need, floors[seg.kind], seg is cur, True)
+            seg.shrink(need, floors[seg.kind])
     return rendered()
 
 
