@@ -34,6 +34,8 @@ class WindowTest(unittest.TestCase):
         self.assertLessEqual(len(got), W.BUDGET)
         self.assertIn("current request", got)
         self.assertIn("reviewer", got)
+        self.assertIn("earlier reply", got)
+        self.assertNotIn("## RELAYED MESSAGE (another agent or a quote)\n\n\n", got)
         self.assertGreater(len(got), 9000)
 
     def test_tool_windows_preserve_current_quote_floor(self):

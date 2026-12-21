@@ -142,7 +142,7 @@ def prev_at(it, i):
     return sum(j < e for j in u) if e >= 0 else len(u)
 
 
-def build(it, i, budget=BUDGET, protect_current=False):
+def build(it, i):
     """The window fields at user message ``it[i]`` (``windows_v2.build`` without the labeler-only ``after``)."""
     users = [x[1] for x in it[:i] if x[0] == "user" and not RELAY.match(x[1])][-2:]
     k = i - 1
@@ -182,10 +182,10 @@ def build(it, i, budget=BUDGET, protect_current=False):
     for floors in ({"user": 300, "relay": 300, "agent": 300, "prev": 1500, "plan": 1500, "cur": KEEP_CUR},
                    {"user": 0, "relay": 0, "agent": 0, "prev": 0, "plan": 0, "cur": KEEP_CUR}):
         for x in order:
-            need = sum(len(y.text) for y in segs) - budget
+            need = sum(len(y.text) for y in segs) - BUDGET
             if need <= 0:
                 break
-            x.shrink(need, floors[x.kind], protect_current and x.kind == "cur", protect_current)
+            x.shrink(need, floors[x.kind])
     return {
         "users": [u.text for u in useg] + [cur.text],
         "prev": pseg.text,
@@ -193,6 +193,68 @@ def build(it, i, budget=BUDGET, protect_current=False):
         "prev_at": prev_at(it, i),
         "cut": [x.kind for x in segs if x.cut],
     }
+
+
+
+def tool_base(it, i, available):
+    """Render tool context against the actual space left after its appendix."""
+    users = [x[1] for x in it[:i] if x[0] == "user" and not RELAY.match(x[1])][-2:]
+    k = i - 1
+    while k >= 0 and not (it[k][0] == "user" and not RELAY.match(it[k][1])):
+        k -= 1
+    context = []
+    for kind, t in it[k + 1:i]:
+        if kind == "user":
+            context.append(["relay", t])
+        elif kind == "asst":
+            if context and context[-1][0] == "agent":
+                context[-1][1] += "\n" + t
+            else:
+                context.append(["agent", t])
+    e = i - 1
+    while e >= 0 and it[e][0] != "asst":
+        e -= 1
+    s = e
+    while s >= 0 and it[s][0] != "user":
+        s -= 1
+    prev = "\n".join(x[1] for x in it[s + 1:e + 1] if x[0] == "asst")
+    plan, j = [], i + 1
+    while j < len(it) and it[j][0] == "asst":
+        plan.append(it[j][1])
+        j += 1
+    useg = [Seg(u, "user") for u in users]
+    cseg = [Seg(t, kind) for kind, t in context]
+    agents = [c for c in cseg if c.kind == "agent"]
+    if agents:  # the agent's latest reply is the last agent item of the span
+        pseg = agents[-1]
+        pseg.kind = "prev"
+    else:  # the agent wrote nothing since the previous user message: prev precedes it
+        pseg = Seg(prev, "prev")
+    cur = Seg(it[i][1], "cur")
+    order = useg + [c for c in cseg if c is not pseg] + [pseg, cur]
+
+    def rendered():
+        earlier = [u.text for u in useg if u.text]
+        context = [{"kind": "relay" if c.kind == "relay" else "agent", "text": c.text}
+                   for c in cseg if c.text]
+        before_prev = sum(1 for n, u in enumerate(useg) if u.text and n < prev_at(it, i))
+        fields = {"users": earlier + [cur.text], "context": context,
+                  "prev": pseg.text, "prev_at": before_prev}
+        result = render(fields)
+        placeholder = "## AGENT'S PREVIOUS REPLY\n\n(none)\n\n"
+        if not pseg.text and len(result) > available:
+            result = result.replace(placeholder, "", 1)
+        return result
+
+    for floors in ({"user": 300, "relay": 300, "agent": 300, "prev": 1500, "cur": KEEP_CUR},
+                   {"user": 0, "relay": 0, "agent": 0, "prev": 0, "cur": KEEP_CUR},
+                   {"user": 0, "relay": 0, "agent": 0, "prev": 0, "cur": 0}):
+        for seg in order:
+            need = len(rendered()) - available
+            if need <= 0:
+                return rendered()
+            seg.shrink(need, floors[seg.kind], seg is cur, True)
+    return rendered()
 
 
 def render(w):
@@ -225,11 +287,8 @@ def window(items, kind="user_message", call=None, output=None):
     if not users:
         raise NoMessage("no user message")
     i = users[-1]
-    tool_moment = kind in ("pre_tool", "tool_result", "tool_failure")
-    fields = build(items[:i + 1], i, protect_current=tool_moment)
-    text = render(fields)
     if kind not in ("pre_tool", "tool_result", "tool_failure"):
-        return text
+        return render(build(items[:i + 1], i))
     work = "\n".join(t if k == "asst" else f"Tool call: {t}" for k, t in items[i + 1:])
     parts = []
     if work:
@@ -241,20 +300,4 @@ def window(items, kind="user_message", call=None, output=None):
                      f"{tail(output or '', OUTPUT_CHARS)}")
     appendix = "\n\n" + "\n\n".join(parts) if parts else ""
     available = BUDGET - len(appendix)
-    if len(text) > available:
-        content_length = sum(map(len, fields["users"])) + sum(len(c["text"]) for c in fields["context"])
-        if not any(c["kind"] == "agent" for c in fields["context"]):
-            content_length += len(fields["prev"])
-        overhead = len(text) - content_length
-        fields = build(items[:i + 1], i, max(KEEP_CUR, available - overhead), protect_current=True)
-        text = render(fields)
-        while len(text) > available and fields["context"]:
-            empty = next((n for n, c in enumerate(fields["context"]) if not c["text"]), 0)
-            fields["context"].pop(empty)
-            text = render(fields)
-        while len(text) > available and len(fields["users"]) > 1:
-            fields["users"].pop(0)
-            text = render(fields)
-        if len(text) > available:
-            text = render(build([items[i]], 0, available - 100, protect_current=True))
-    return text + appendix
+    return tool_base(items[:i + 1], i, available) + appendix
