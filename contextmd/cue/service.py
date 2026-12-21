@@ -60,6 +60,8 @@ class Variant:
         self.attention = spec.get("attention", "sdpa")
         if self.attention not in ("sdpa", "flex"):
             raise ValueError(f"{vid}: attention must be sdpa or flex, got {self.attention!r}")
+        if self.attention == "flex" and spec.get("compile") is not True:
+            raise ValueError("attention='flex' requires compile=True")
         self.threshold = float(spec["threshold"])
         raw_k = spec.get("prefilter_top_k", DEFAULT_PREFILTER_TOP_K)
         if raw_k is None:
@@ -363,12 +365,11 @@ def _warmup(scorer, variant):
     scorer.score("Hello", ["Entry"])
     for repeats, k in ((127, 16), (433, 21), (594, 29), (3949, 16), (6144, 45)):
         scorer.score(" step" * repeats, docs[:k])
-    if variant.spec.get("compile"):
-        from .qwen import torch
-        # Held-out shapes must reuse warm graphs before we advertise readiness.
-        with torch.compiler.set_stance("fail_on_recompile"):
-            scorer.score(" step" * 250, docs[:12])
-            scorer.score(" step" * 3700, docs[:32])
+    from .qwen import torch
+    # Held-out shapes must reuse warm graphs before we advertise readiness.
+    with torch.compiler.set_stance("fail_on_recompile"):
+        scorer.score(" step" * 250, docs[:12])
+        scorer.score(" step" * 3700, docs[:32])
 
 
 def serve(config_path: Path) -> int:
@@ -377,7 +378,8 @@ def serve(config_path: Path) -> int:
     # Inductor reads these at import time. Unit environment takes precedence.
     for key in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE"):
         if key in cfg:
-            os.environ.setdefault(key, os.path.expanduser(cfg[key]))
+            val = str(cfg[key])
+            os.environ.setdefault(key, os.path.expanduser(val) if key == "TORCHINDUCTOR_CACHE_DIR" else val)
     from .qwen import Scorer
     s = variant.spec
     t0 = time.time()

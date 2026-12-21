@@ -228,6 +228,8 @@ class Scorer:
                  compile: bool = False, max_doc_cache: int = MAX_DOC_CACHE, attention: str = "sdpa"):
         if attention not in ("sdpa", "flex"):
             raise ValueError("attention must be sdpa or flex")
+        if attention == "flex" and compile is not True:
+            raise ValueError("attention='flex' requires compile=True")
         self.attention = attention
         global _CUDA_BLOCKING_SYNC_SET
         if torch is None:
@@ -251,8 +253,8 @@ class Scorer:
             raise ValueError(f"unknown quant {quant!r}")
         m.eval()
         if attention == "flex":
-            m.config._attn_implementation = "flex_attention"
-            self._decoder = _compile_flex(m.model) if compile else m.model
+            m.set_attn_implementation("flex_attention")
+            self._decoder = _compile_flex(m.model)
         else:
             self._decoder = torch.compile(m.model, dynamic=True) if compile else m.model
         self.causal = m
