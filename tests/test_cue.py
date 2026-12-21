@@ -18,6 +18,27 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_tool_windows_preserve_current_quote_floor(self):
+        quote = '<assistant_citations>[{"id":"a","citation":{"text":"' + 'q' * 8000 + '"}}]</assistant_citations>'
+        items = [("user", quote), ("asst", "w" * 2500)]
+        got = W.window(items, "pre_tool", call="c" * 1000)
+        self.assertLessEqual(len(got), W.BUDGET)
+        self.assertGreaterEqual(got.count('q'), W.KEEP_CUR - 100)
+
+    def test_empty_tool_appendix_is_bounded(self):
+        items = [("user", "x" * 11000)]
+        for kind in ("tool_result", "pre_tool", "tool_failure"):
+            with self.subTest(kind=kind):
+                self.assertLessEqual(len(W.window(items, kind)), W.BUDGET)
+        self.assertGreater(len(W.window(items)), W.BUDGET)
+
+    def test_tool_window_retains_history_when_space_remains(self):
+        items = [("user", "h" * 3200), ("asst", "a" * 3600),
+                 ("user", "current" * 230), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertLessEqual(len(got), W.BUDGET)
+        self.assertIn("a" * 100, got)
+
     def test_tool_windows_fit_total_budget(self):
         items = [("user", "old " * 4000), ("asst", "history " * 2000),
                  ("user", "current request"), ("asst", "w" * W.WORK_CHARS)]

@@ -13,8 +13,8 @@ with the Cue service and changes only with a retrained adapter (#4).
 
 Items are the thread's messages in time order: ``("user", text)``, ``("asst", text)`` or ``("tool", text)``. A
 message moment scores the window at the last user message. A tool moment (before a call, or a failed call) is
-outside the training data: it scores the same window plus the agent's work since that message, the proposed call
-and, after a failure, the end of its output. The moment kind is logged with every score, so #4 can measure it.
+outside the training data: it scores a bounded window including the agent's work since that message, the proposed
+call and, after a failure, the end of its output. The moment kind is logged with every score, so #4 can measure it.
 """
 
 from __future__ import annotations
@@ -110,14 +110,18 @@ class Seg:
         f = {"user": middle, "relay": head, "agent": tail, "prev": tail, "plan": head, "cur": tail}[self.kind]
         return f(t, self.limit)
 
-    def shrink(self, need, floor):
+    def shrink(self, need, floor, protect_floor=False):
         """Remove up to `need` characters without going below `floor`. Quoted text goes first."""
         before = len(self.text)
         for qcap in (200, 0):
             if self.kind in ("plan", "prev", "agent") or len(self.text) <= floor or before - len(self.text) >= need:
                 break
             if "QUOTED REPLY" in self.text and (self.qcap is None or self.qcap > qcap):
+                previous = self.qcap
                 self.qcap = qcap
+                if protect_floor and len(self.text) < min(before, floor):
+                    self.qcap = previous
+                    continue
                 self.cut = True
         now = len(self.text)
         left = need - (before - now)
@@ -136,7 +140,7 @@ def prev_at(it, i):
     return sum(j < e for j in u) if e >= 0 else len(u)
 
 
-def build(it, i, budget=BUDGET):
+def build(it, i, budget=BUDGET, protect_current=False):
     """The window fields at user message ``it[i]`` (``windows_v2.build`` without the labeler-only ``after``)."""
     users = [x[1] for x in it[:i] if x[0] == "user" and not RELAY.match(x[1])][-2:]
     k = i - 1
@@ -179,7 +183,7 @@ def build(it, i, budget=BUDGET):
             need = sum(len(y.text) for y in segs) - budget
             if need <= 0:
                 break
-            x.shrink(need, floors[x.kind])
+            x.shrink(need, floors[x.kind], protect_current and x.kind == "cur")
     return {
         "users": [u.text for u in useg] + [cur.text],
         "prev": pseg.text,
@@ -219,7 +223,9 @@ def window(items, kind="user_message", call=None, output=None):
     if not users:
         raise NoMessage("no user message")
     i = users[-1]
-    text = render(build(items[:i + 1], i))
+    tool_moment = kind in ("pre_tool", "tool_result", "tool_failure")
+    fields = build(items[:i + 1], i, protect_current=tool_moment)
+    text = render(fields)
     if kind not in ("pre_tool", "tool_result", "tool_failure"):
         return text
     work = "\n".join(t if k == "asst" else f"Tool call: {t}" for k, t in items[i + 1:])
@@ -231,14 +237,16 @@ def window(items, kind="user_message", call=None, output=None):
     if call and kind == "tool_failure":
         parts.append(f"## TOOL CALL THAT FAILED\n\n{head(call, CALL_CHARS)}\n\nEnd of its output:\n"
                      f"{tail(output or '', OUTPUT_CHARS)}")
-    if not parts:
-        return text
-    appendix = "\n\n" + "\n\n".join(parts)
+    appendix = "\n\n" + "\n\n".join(parts) if parts else ""
     available = BUDGET - len(appendix)
     if len(text) > available:
-        fields = build(items[:i + 1], i, max(KEEP_CUR, BUDGET - (len(text) - BUDGET) - len(appendix)))
+        content_length = sum(map(len, fields["users"])) + sum(len(c["text"]) for c in fields["context"])
+        if not any(c["kind"] == "agent" for c in fields["context"]):
+            content_length += len(fields["prev"])
+        overhead = len(text) - content_length
+        fields = build(items[:i + 1], i, max(KEEP_CUR, available - overhead), protect_current=True)
         text = render(fields)
         if len(text) > available:
             # A large number of section headings can exceed the remaining budget.
-            text = render(build([items[i]], 0, available - 100))
+            text = render(build([items[i]], 0, available - 100, protect_current=True))
     return text + appendix
