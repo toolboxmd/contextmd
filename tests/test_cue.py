@@ -1,4 +1,5 @@
 import json
+import random
 import socket
 import subprocess
 import sys
@@ -8,7 +9,9 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -153,6 +156,198 @@ class FakeScorer:
         return [float(len(d)) / 10 for d in docs], {"window_tokens": 7, "window_cut": False}
 
 
+class FlexTest(unittest.TestCase):
+    @staticmethod
+    def layout(prefix, lengths):
+        owners = [-1] * prefix
+        ends = []
+        for i, size in enumerate(lengths):
+            owners.extend([i] * size)
+            ends.append(len(owners) - 1)
+        return owners, ends
+
+    def test_block_spans_without_torch(self):
+        layouts = [(prefix, lengths)
+                   for prefix in (1, 127, 128, 129, 256)
+                   for lengths in ([1], [127], [128], [129], [513, 1, 127, 128, 129], [1] * 260)]
+        # The last query in block 2 belongs to a different suffix.
+        layouts.append((128, [255, 50]))
+        rng = random.Random(99)
+        layouts.extend((rng.randint(1, 256), [rng.randint(1, 384) for _ in range(rng.randint(1, 4))])
+                       for _ in range(12))
+        for prefix, lengths in layouts:
+            with self.subTest(prefix=prefix, lengths=lengths):
+                owners, ends = self.layout(prefix, lengths)
+                n = len(owners)
+                count, buf = qwen._kv_metadata(prefix, ends)
+                self.assertEqual(count, (n + 127) // 128)
+                owners.extend([-2] * (count * 128 - n))
+                visible = qwen._visibility(owners)
+                for row in range(count):
+                    blocks = []
+                    for base in (0, count * (count + 1)):
+                        offset = base + count + row * count
+                        cols = list(buf[offset:offset + buf[base + row]])
+                        self.assertEqual(cols, sorted(set(cols)))
+                        blocks.append(set(cols))
+                    partial, full = blocks
+                    hits = [0] * count
+                    for q in range(row * 128, (row + 1) * 128):
+                        for k in range(count * 128):
+                            actual = k // 128 in full or (k // 128 in partial and visible(0, 0, q, k))
+                            expected = k <= q < n and (k < prefix or owners[k] == owners[q])
+                            hits[k // 128] += expected
+                            if actual != expected:
+                                self.fail((prefix, lengths, q, k))
+                    self.assertEqual(full, {i for i, size in enumerate(hits) if size == 128**2})
+                    self.assertEqual(partial, {i for i, size in enumerate(hits) if 0 < size < 128**2})
+
+    @unittest.skipIf(qwen.torch is None, "requires torch")
+    def test_real_cpu_block_mask_matches_dense_across_chunks(self):
+        torch = qwen.torch
+        scorer = object.__new__(qwen.Scorer)
+        scorer.pre = scorer.head = []
+        scorer.prefix = lambda window: ([0] * 129, False)
+        scorer.doc = lambda length: [1] * length
+        chunks = []
+
+        def packed(pre, docs):
+            chunks.append(docs)
+            owners, ends = self.layout(len(pre), docs)
+            bm = qwen._make_flex(owners, len(pre), ends, device="cpu")
+            self.assertEqual(bm.BLOCK_SIZE, (128, 128))
+            n = len(owners)
+            q = torch.arange(n)[:, None]
+            k = q.T
+            owner = torch.tensor(owners)
+            dense = ((q >= k) & ((owner[k] == -1) | (owner[q] == owner[k])))[None, None]
+            actual = torch.zeros_like(dense)
+            for counts, indices, full in ((bm.kv_num_blocks, bm.kv_indices, False),
+                                          (bm.full_kv_num_blocks, bm.full_kv_indices, True)):
+                for row, count in enumerate(counts[0, 0].tolist()):
+                    cols = indices[0, 0, row, :count].tolist()
+                    expected = []
+                    for col in range((n + 127) // 128):
+                        tile = dense[0, 0, row*128:(row+1)*128, col*128:(col+1)*128]
+                        hits = tile.sum().item()
+                        if hits and (hits == 128**2) == full:
+                            expected.append(col)
+                    self.assertEqual(cols, expected)
+                    for col in cols:
+                        r = slice(row * 128, (row + 1) * 128)
+                        c = slice(col * 128, (col + 1) * 128)
+                        actual[:, :, r, c] = True if full else bm.mask_mod(0, 0, q[r], k[:, c])
+            self.assertTrue(torch.equal(actual, dense))
+            return torch.zeros(len(docs))
+
+        scorer.packed = packed
+        with mock.patch.object(qwen, "MAX_TOKENS", 650):
+            _, info = scorer.score("", [127, 128, 129, 512, 1, 9])
+        self.assertEqual(info["sequences"], 3)
+        self.assertEqual(chunks, [[127, 128, 129], [512, 1], [9]])
+
+    def test_flex_routes_block_mask_directly_to_decoder(self):
+        hf = mock.MagicMock()
+        model = hf.AutoModelForCausalLM.from_pretrained.return_value.to.return_value
+        hf.AutoTokenizer.from_pretrained.return_value.encode.return_value = [1]
+        with mock.patch.dict(sys.modules, transformers=hf), mock.patch.object(qwen, "torch") as t, \
+                mock.patch.object(qwen, "_make_flex") as build:
+            t.compile.side_effect = lambda fn, **kw: fn
+            t.compiler.is_compiling.return_value = True
+            scorer = qwen.Scorer("qwen3-4b", "judge", None, attention="flex", compile=True)
+            t.compile.assert_called_once_with(mock.ANY, dynamic=True, fullgraph=True)
+            model.set_attn_implementation.assert_called_once_with("flex_attention")
+            scorer.packed([1, 2], ["a", "b"])
+            build.assert_called_once_with([-1, -1, 0, 0, 1, 1], 2, [3, 5])
+            self.assertIs(model.model.call_args.kwargs["attention_mask"], build.return_value)
+            t.full.assert_not_called()
+
+    def test_compile_guard_rejects_eager(self):
+        with mock.patch.object(qwen, "torch") as t:
+            t.compile.side_effect = lambda fn, **kw: fn
+            t.compiler.is_compiling.return_value = False
+            decoder = qwen._compile_flex(mock.Mock())
+            with self.assertRaisesRegex(RuntimeError, "fell back to eager"):
+                decoder(None, None, None, False)
+
+    def test_flex_requires_compile(self):
+        error = "attention='flex' requires compile=True"
+        spec = {"threshold": 0.5, "attention": "flex", "compile": False}
+        with self.assertRaisesRegex(ValueError, error):
+            service.Variant("bad", spec)
+        with self.assertRaisesRegex(ValueError, error):
+            qwen.Scorer("qwen3-4b", "judge", None, attention="flex", compile=False)
+        config = json.loads((BIN.parents[1] / "deploy/cue/service.example.json").read_text())
+        config["variants"]["bad"] = spec
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            for active in (config["active"], "bad"):
+                config["active"] = active
+                path.write_text(json.dumps(config))
+                with self.assertRaisesRegex(ValueError, error):
+                    service.load_config(path)
+
+    def test_attention_validation_and_health(self):
+        for invalid in ("flash", "", True, None, []):
+            with self.assertRaisesRegex(ValueError, "attention must be sdpa or flex"):
+                service.Variant("bad", {"threshold": 0.5, "attention": invalid})
+        variant = service.Variant("v2", {"threshold": 0.5, "attention": "flex", "compile": True})
+        with service.make_server("127.0.0.1", 0, variant, FakeScorer()) as server:
+            threading.Thread(target=server.handle_request, daemon=True).start()
+            with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}/health", timeout=5) as r:
+                self.assertEqual(json.load(r)["attention"], "flex")
+
+    def test_unit_cache_environment_wins(self):
+        env = {"TORCHINDUCTOR_CACHE_DIR": "/unit/cache", "TORCHINDUCTOR_FX_GRAPH_CACHE": "0"}
+        with mock.patch.dict(service.os.environ, env), mock.patch.object(qwen, "Scorer"), \
+                mock.patch.object(service, "make_server"):
+            service.serve(BIN.parents[1] / "deploy/cue/service.example.json")
+            for key, value in env.items():
+                self.assertEqual(service.os.environ[key], value)
+
+    def test_flex_warms_before_bind(self):
+        config = json.loads((BIN.parents[1] / "deploy/cue/service.example.json").read_text())
+        config["variants"][config["active"]]["attention"] = "flex"
+        config["TORCHINDUCTOR_FX_GRAPH_CACHE"] = 1
+        with mock.patch.object(service, "load_config", return_value=config), \
+                mock.patch.dict(service.os.environ, {}, clear=True), \
+                mock.patch.object(qwen, "Scorer") as factory, mock.patch.object(qwen, "torch") as t, \
+                mock.patch.object(service, "make_server") as bind:
+            score = factory.return_value.score
+            active = None
+            stances = []
+
+            @contextmanager
+            def stance(name):
+                nonlocal active
+                active = name
+                try:
+                    yield
+                finally:
+                    active = None
+
+            def record(*args):
+                bind.assert_not_called()
+                stances.append(active)
+
+            t.compiler.set_stance.side_effect = stance
+            score.side_effect = record
+            service.serve(Path("config"))
+            self.assertEqual(factory.call_args.kwargs["attention"], "flex")
+            self.assertEqual(service.os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"], "1")
+            calls = [c.args for c in score.call_args_list]
+            self.assertEqual([len(docs) for _, docs in calls], [1, 16, 21, 29, 16, 45, 12, 32])
+            self.assertGreater(len(calls[5][0]), len(calls[1][0]) * 10)
+            t.compiler.set_stance.assert_called_once_with("fail_on_recompile")
+            self.assertEqual(stances, [None] * 6 + ["fail_on_recompile"] * 2)
+            bind.assert_called_once()
+            score.side_effect = [None] * 6 + [RuntimeError("recompiled")]
+            bind.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "recompiled"):
+                service.serve(Path("config"))
+            bind.assert_not_called()
+
+
 class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.scorer = FakeScorer()
@@ -185,7 +380,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(text, W.window([("user", "Open the PR")]))
         self.assertEqual(docs, ["A: when", "B: when it applies"])
         with urllib.request.urlopen(f"{self.url}/health", timeout=5) as r:
-            self.assertEqual(json.loads(r.read()), {"ok": True, "adapter": "v1", "threshold": 0.5})
+            self.assertEqual(json.loads(r.read()), {"ok": True, "adapter": "v1", "threshold": 0.5, "attention": "sdpa"})
 
     def test_a_scorer_failure_answers_500(self):
         def boom(text, docs):

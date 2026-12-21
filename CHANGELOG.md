@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.6.0] - 2026-12-21
+
+### Added
+
+- Cue variants can opt into FlexAttention with startup shape checks and persistent Inductor graph caching. SDPA remains the default.
+
 ## [1.5.0] - 2026-12-21
 
 ### Added

@@ -6,9 +6,11 @@ After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
+UMask=0077
 Type=simple
 Environment=HF_HUB_OFFLINE=1
 Environment=TORCHINDUCTOR_CACHE_DIR=%h/.cache/contextmd-cue/inductor
+Environment=TORCHINDUCTOR_FX_GRAPH_CACHE=1
 ExecStart=%h/.local/share/contextmd-cue/venv/bin/python -I %h/.local/share/contextmd-cue/app/bin/contextmd-cue serve %h/.config/contextmd-cue/service.json
 Restart=on-failure
 RestartSec=30

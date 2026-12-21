@@ -402,7 +402,14 @@ after its warm-up, so while it starts, callers see a refused connection.
 Variants are named in `~/.config/contextmd-cue/service.json` (template
 [`deploy/cue/service.example.json`](deploy/cue/service.example.json)): base
 model, adapter, quantization, compile and the variant's own threshold. One is
-`active`, the one before it `previous`.
+`active`, the one before it `previous`. Per variant, `attention` defaults to
+`"sdpa"`. Set `"flex"` for block-sparse attention only after validating that
+variant's threshold. Flex requires `"compile": true`, even for inactive
+variants. Check the active backend at `/health`. Flex
+warms several pack sizes and checks graph reuse before binding.
+The unit sets `TORCHINDUCTOR_CACHE_DIR` and `TORCHINDUCTOR_FX_GRAPH_CACHE=1`
+for restart reuse. The example config supplies the same defaults when
+running manually. Keep the cache private to the service user (mode `0700`).
 
 | Canonical source | Deployed copy on bestia | Mode |
 | --- | --- | --- |

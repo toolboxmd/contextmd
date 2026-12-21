@@ -10,10 +10,10 @@ API (bound to one address, the tailnet's; the caller is a Chromeria serving modu
     POST /score  {"items": [[kind, text], ...], "moment": {"kind": ..., "call": ..., "output": ...},
                   "entries": [{"id": ..., "doc": "<name>: <applies>", "pinned": false}], "deadline_ms": 1500,
                   "prefilter_top_k": 16}  # optional; 0 or null bypasses pre-filtering for full-corpus eval
-             ->  {"adapter": id, "threshold": t, "scores": {id: score}, "ms": n, "queue_ms": n, "window_chars": n,
+             ->  {"adapter": id, "attention": backend, "threshold": t, "scores": {id: score}, "ms": n, "queue_ms": n, "window_chars": n,
                   "window_tokens": n, "window_cut": bool, "entries_total": n, "entries_scored": n, "scored_ids": [id, ...]}
                  503 {"error": "expired"} when the request waited past its deadline for the GPU
-    GET  /health -> {"ok": true, "adapter": id, "threshold": t}
+    GET  /health -> {"ok": true, "adapter": id, "threshold": t, "attention": backend}
 
 Optional pinned entries bypass pruning and leave the full top-K budget for other entries.
 The window is built here (``window.py``), because its format belongs to the adapter. Requests run one at a time on
@@ -57,6 +57,11 @@ class Variant:
     def __init__(self, vid: str, spec: dict):
         self.id = vid
         self.spec = spec
+        self.attention = spec.get("attention", "sdpa")
+        if self.attention not in ("sdpa", "flex"):
+            raise ValueError(f"{vid}: attention must be sdpa or flex, got {self.attention!r}")
+        if self.attention == "flex" and spec.get("compile") is not True:
+            raise ValueError("attention='flex' requires compile=True")
         self.threshold = float(spec["threshold"])
         raw_k = spec.get("prefilter_top_k", DEFAULT_PREFILTER_TOP_K)
         if raw_k is None:
@@ -177,6 +182,8 @@ def load_config(path: Path) -> dict:
             raise ValueError(f"{path}: missing {key}")
     if cfg["active"] not in cfg["variants"]:
         raise ValueError(f"{path}: active variant {cfg['active']!r} is not in variants")
+    for vid, spec in cfg["variants"].items():
+        Variant(vid, spec)
     return cfg
 
 
@@ -260,7 +267,8 @@ def make_server(host: str, port: int, variant: Variant, score,
         def do_GET(self):
             if self.path != "/health":
                 return self.reply(404, {"error": "not found"})
-            self.reply(200, {"ok": True, "adapter": variant.id, "threshold": variant.threshold})
+            self.reply(200, {"ok": True, "adapter": variant.id, "attention": variant.attention,
+                             "threshold": variant.threshold})
 
         def do_POST(self):
             arrived = time.monotonic()
@@ -323,7 +331,7 @@ def make_server(host: str, port: int, variant: Variant, score,
             full_scores = [pruned_score] * len(entries)
             for idx, s in zip(selected_idx, sel_scores):
                 full_scores[idx] = s
-            self.reply(200, {"adapter": variant.id, "threshold": variant.threshold,
+            self.reply(200, {"adapter": variant.id, "attention": variant.attention, "threshold": variant.threshold,
                              "scored_ids": [entries[i]["id"] for i in selected_idx],
                              "scores": {e["id"]: s for e, s in zip(entries, full_scores)},
                              "ms": round(ms, 1), "queue_ms": round(waited * 1000, 1), "window_chars": len(text),
@@ -342,22 +350,46 @@ def warmup_windows():
     return [W.window([("user", sentence * n)]) for n in (2, 8, 20, 45, 90, 140)]
 
 
-WARMUP_DOCS = [f"Entry {k}: The agent is about to do step {k} of a task and needs procedure {k}." for k in range(9)]
+WARMUP_DOCS = [f"Entry {k}: The agent is about to do step {k} of a task and needs procedure {k}." for k in range(45)]
+
+
+def _warmup(scorer, variant):
+    if variant.attention == "sdpa":
+        for text in warmup_windows():
+            scorer.score(text, WARMUP_DOCS[:9])
+        return
+
+    # Replay K values across short and long windows, plus a tiny final chunk.
+    # Use longer cards here so the largest pack approaches the token limit.
+    docs = [doc + " Check the current procedure before continuing." * 12 for doc in WARMUP_DOCS]
+    scorer.score("Hello", ["Entry"])
+    for repeats, k in ((127, 16), (433, 21), (594, 29), (3949, 16), (6144, 45)):
+        scorer.score(" step" * repeats, docs[:k])
+    from .qwen import torch
+    # Held-out shapes must reuse warm graphs before we advertise readiness.
+    with torch.compiler.set_stance("fail_on_recompile"):
+        scorer.score(" step" * 250, docs[:12])
+        scorer.score(" step" * 3700, docs[:32])
 
 
 def serve(config_path: Path) -> int:
     cfg = load_config(config_path)
     variant = Variant(cfg["active"], cfg["variants"][cfg["active"]])
+    # Inductor reads these at import time. Unit environment takes precedence.
+    for key in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE"):
+        if key in cfg:
+            val = str(cfg[key])
+            os.environ.setdefault(key, os.path.expanduser(val) if key == "TORCHINDUCTOR_CACHE_DIR" else val)
     from .qwen import Scorer
     s = variant.spec
     t0 = time.time()
-    scorer = Scorer(s["model"], s["instruction"], s.get("adapter"), s.get("quant", "none"), bool(s.get("compile")))
+    scorer = Scorer(s["model"], s["instruction"], s.get("adapter"), s.get("quant", "none"), bool(s.get("compile")),
+                    attention=variant.attention)
     loaded = time.time() - t0
-    for text in warmup_windows():
-        scorer.score(text, WARMUP_DOCS)
+    _warmup(scorer, variant)
     server = make_server(cfg["host"], int(cfg["port"]), variant, scorer.score)
-    print(json.dumps({"serving": variant.id, "threshold": variant.threshold, "host": cfg["host"],
-                      "port": cfg["port"], "load_s": round(loaded, 1),
+    print(json.dumps({"serving": variant.id, "attention": variant.attention, "threshold": variant.threshold,
+                      "host": cfg["host"], "port": cfg["port"], "load_s": round(loaded, 1),
                       "warmup_s": round(time.time() - t0 - loaded, 1)}), flush=True)
     server.serve_forever()
     return 0
