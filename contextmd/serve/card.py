@@ -87,8 +87,8 @@ def _short(value, chars: int = TEXT_CHARS) -> str:
     return text if len(text) <= chars else text[:chars] + f"... [{len(text) - chars} chars cut]"
 
 
-def rule_text(row: dict, db_path: Path) -> dict:
-    """The served entry's text at the served version: from its store's Git history, else the deny text."""
+def reference_text(row: dict) -> dict | None:
+    """Recover the entry at its recorded version for reference only."""
     for directory in row["owners"]:
         root = Path(directory)
         if not root.is_dir():
@@ -107,6 +107,14 @@ def rule_text(row: dict, db_path: Path) -> dict:
             found = _from_history(path, row["version"])
             if found:
                 return found
+    return None
+
+
+def rule_text(row: dict, db_path: Path) -> dict:
+    """Use only the actual reply or a recorded deny probe as delivery evidence."""
+    reply = _reply_text(db_path, row["candidate_id"])
+    if reply and reply["text"]:
+        return {"source": "reply", "target": None, **reply}
     import sqlite3
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -114,17 +122,10 @@ def rule_text(row: dict, db_path: Path) -> dict:
                            (row["candidate_id"],)).fetchone()
     finally:
         db.close()
+    body = reply["body"] if reply else None
     if probe and probe[0]:
-        return {"source": "deny_text", "text": probe[0], "target": None}
-    reply = _reply_text(db_path, row["candidate_id"])
-    if reply:
-        return {"source": "reply", "target": None, **reply}
-    return {"source": "unavailable", "text": None, "target": None}
-
-
-HEADS = ("ContextMD, the user's own rule store, applies this rule from the user here:",
-         "ContextMD, the user's own rule store, stopped this call: follow this rule from the user, "
-         "then run the same call again.")
+        return {"source": "deny_text", "text": probe[0], "target": None, "body": body}
+    return {"source": "unavailable", "text": None, "target": None, "body": body}
 
 
 def _reply_text(db_path: Path, candidate: int) -> dict | None:
@@ -143,24 +144,18 @@ def _reply_text(db_path: Path, candidate: int) -> dict | None:
         return None
     body, count = found
     try:
-        texts = list(_strings(json.loads(body)))
+        payload = json.loads(body)
     except ValueError:
-        texts = [body]
-    text = "\n\n".join(t for t in texts if len(t) > 20).strip()
-    for head in HEADS:
-        text = text.replace(head, "").strip()
-    return {"text": text, "rules_in_reply": count} if text else None
-
-
-def _strings(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for v in value.values():
-            yield from _strings(v)
-    elif isinstance(value, list):
-        for v in value:
-            yield from _strings(v)
+        payload = body
+    text = payload
+    if isinstance(payload, dict):
+        fields = payload.get("hookSpecificOutput", payload)
+        keys = ("additionalContext", "permissionDecisionReason", "context", "deny", "pointer")
+        if isinstance(fields, dict):
+            text = next((fields[k] for k in keys if isinstance(fields.get(k), str)), None)
+    if not isinstance(text, str) or not text.strip():
+        text = None
+    return {"body": body, "text": text, "rules_in_reply": count}
 
 
 def _from_history(path: Path, version: str) -> dict | None:
@@ -251,6 +246,7 @@ def build(db_path: Path, observer: report.Observer, candidate: int, command: str
     built = {"candidate": candidate, "entry": row["entry"], "version": row["version"], "key": row["key"],
             "harness": row["harness"], "seam": row["seam"], "moment": row["moment"], "shown": row["shown"],
             "lift": row["lift"], "late": row["late"], "evidence": row["evidence"], "rule": rule,
+            "reference": reference_text(row),
             "window": {"end": end, "events": len(events)}, "events": events, "no_evidence": no_evidence}
     built.update({key: row[key] for key in ("consumed", "shown_source", "shown_request", "shown_reason")})
     built["allowed_labels"] = allowed_labels(built)
@@ -298,13 +294,11 @@ def render(card: dict) -> str:
         + (f"No evidence: {card['no_evidence']}." if card["no_evidence"]
            else f"{card['window']['events']} events, {ENDS[card['window']['end']]}.") + proof,
         "",
-        f"## Rule ({card['rule']['source']}, version {card['version']})"
+        f"## Delivered rule ({card['rule']['source']}, version {card['version']})"
         + (f"; the reply carried {card['rule']['rules_in_reply']} rules, this is one of them"
            if (card["rule"].get("rules_in_reply") or 1) > 1 else ""),
         card["rule"]["text"] or "(the served text is not recoverable)",
     ]
-    if card["rule"].get("target"):
-        lines.append(f"Pointer: read {card['rule']['target']}")
     if card["events"]:
         lines += ["", "## Events"]
         for e in card["events"]:

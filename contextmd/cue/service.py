@@ -8,13 +8,14 @@
 API (bound to one address, the tailnet's; the caller is a Chromeria serving module):
 
     POST /score  {"items": [[kind, text], ...], "moment": {"kind": ..., "call": ..., "output": ...},
-                  "entries": [{"id": ..., "doc": "<name>: <applies>"}], "deadline_ms": 1500,
+                  "entries": [{"id": ..., "doc": "<name>: <applies>", "pinned": false}], "deadline_ms": 1500,
                   "prefilter_top_k": 16}  # optional; 0 or null bypasses pre-filtering for full-corpus eval
              ->  {"adapter": id, "threshold": t, "scores": {id: score}, "ms": n, "queue_ms": n, "window_chars": n,
-                  "window_tokens": n, "window_cut": bool, "entries_total": n, "entries_scored": n}
+                  "window_tokens": n, "window_cut": bool, "entries_total": n, "entries_scored": n, "scored_ids": [id, ...]}
                  503 {"error": "expired"} when the request waited past its deadline for the GPU
     GET  /health -> {"ok": true, "adapter": id, "threshold": t}
 
+Optional pinned entries bypass pruning and leave the full top-K budget for other entries.
 The window is built here (``window.py``), because its format belongs to the adapter. Requests run one at a time on
 the GPU; one still waiting when its deadline passes is dropped, not run. Windows exist only in memory: nothing about
 a request is written to disk, and the caller's serving log keeps ids, scores and timing. The process binds only
@@ -200,6 +201,8 @@ def parse_request(raw: bytes) -> dict:
         if not (isinstance(e, dict) and isinstance(e.get("id"), str) and isinstance(e.get("doc"), str)
                 and e["doc"] and len(e["doc"]) <= MAX_DOC_CHARS):
             raise ValueError(f"each entry needs an id and a doc of at most {MAX_DOC_CHARS} characters")
+        if not isinstance(e.get("pinned", False), bool):
+            raise ValueError("entry.pinned must be a boolean")
     moment = req.get("moment") or {}
     if not isinstance(moment, dict):
         raise ValueError("moment must be an object")
@@ -284,7 +287,8 @@ def make_server(host: str, port: int, variant: Variant, score,
             entries = req["entries"]
             all_docs = [e["doc"] for e in entries]
             effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
-            selected_idx = selector.select(text, all_docs, top_k=effective_top_k)
+            pinned = {i for i, e in enumerate(entries) if e.get("pinned")}
+            selected_idx = selector.select(text, all_docs, top_k=effective_top_k, pinned=pinned)
             selected_docs = [all_docs[i] for i in selected_idx]
 
             deadline_at = arrived + req["deadline_ms"] / 1000.0
@@ -320,6 +324,7 @@ def make_server(host: str, port: int, variant: Variant, score,
             for idx, s in zip(selected_idx, sel_scores):
                 full_scores[idx] = s
             self.reply(200, {"adapter": variant.id, "threshold": variant.threshold,
+                             "scored_ids": [entries[i]["id"] for i in selected_idx],
                              "scores": {e["id"]: s for e, s in zip(entries, full_scores)},
                              "ms": round(ms, 1), "queue_ms": round(waited * 1000, 1), "window_chars": len(text),
                              "entries_total": len(entries), "entries_scored": len(selected_idx), **info})

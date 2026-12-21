@@ -107,6 +107,12 @@ class _DocCache:
         return key in self._items
 
 
+def _logit_difference(hidden, weights):
+    # Casting after projection leaves each logit rounded to the bf16 grid.
+    logits = torch.nn.functional.linear(hidden.float(), weights.float())
+    return logits[:, 0] - logits[:, 1]
+
+
 class Scorer:
     def __init__(self, model: str, instruction: str, adapter: str | None, quant: str = "none",
                  compile: bool = False, max_doc_cache: int = MAX_DOC_CACHE):
@@ -187,8 +193,7 @@ class Scorer:
         last = torch.tensor(last_idx, dtype=torch.long, device="cuda")
         h = self.causal.model(input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=False).last_hidden_state
         w = self.causal.lm_head.weight[[self.yes, self.no]]
-        lg = torch.nn.functional.linear(h[0, last], w).float()
-        return lg[:, 0] - lg[:, 1]
+        return _logit_difference(h[0, last], w)
 
     def score(self, window: str, docs: list[str]) -> tuple[list[float], dict]:
         """One score per doc, plus the input sizes for the log."""

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.0] - 2026-12-21
+
+### Added
+
+- Cue preserves Unicode, scores pinned entries outside the shortlist and reports scored IDs. The yes/no projection uses fp32 and judge cards separate deliveries from repository text.
+
 ## [1.4.1] - 2026-12-21
 
 ### Changed

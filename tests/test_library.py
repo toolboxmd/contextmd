@@ -160,7 +160,7 @@ class LibraryAdmissionTest(unittest.TestCase):
 
 class LibraryRegressionTest(unittest.TestCase):
     def test_cue_history_keeps_its_legacy_text_and_record_target(self):
-        from contextmd.serve.card import rule_text
+        from contextmd.serve.card import reference_text
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             library = root / 'library'
@@ -173,7 +173,7 @@ class LibraryRegressionTest(unittest.TestCase):
                 subprocess.run(['git', '-C', d, *args], check=True, capture_output=True)
             p.write_text('---\nid: cue\nname: Cue\napplies: "When this holds."\n---\nNew knowledge.')
             row = {'entry': 'cue', 'version': hashlib.sha256(old).hexdigest()[:12], 'owners': {str(library): None}}
-            recovered = rule_text(row, root / 'unused.sqlite')
+            recovered = reference_text(row)
             self.assertEqual(recovered['source'], 'store_history')
             self.assertEqual(recovered['text'], 'Old knowledge.')
             self.assertEqual(recovered['target'], str(root / 'record.md'))
