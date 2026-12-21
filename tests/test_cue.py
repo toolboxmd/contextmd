@@ -18,6 +18,19 @@ BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-cue"
 
 
 class WindowTest(unittest.TestCase):
+    def test_tool_window_preserves_instruction_amid_multiple_quotes(self):
+        cite = lambda char: '<assistant_citations>[{"citation":{"text":"' + char * 4000 + '"}}]</assistant_citations>'
+        current = "Never deploy without approval. " + cite('q') + cite('r')
+        items = [("user", current), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("Never deploy without approval.", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+        items = [("user", cite('q') + "Critical instruction survives." + cite('r')),
+                 ("user", "p" * 4000), ("asst", "w" * 2500)]
+        got = W.window(items, "tool_failure", call="c" * 1000, output="e" * 1000)
+        self.assertIn("Critical instruction survives.", got)
+        self.assertLessEqual(len(got), W.BUDGET)
+
     def test_tool_window_shortens_quote_before_current_instruction(self):
         quote = '<assistant_citations>[{"citation":{"text":"' + 'q' * 7000 + '"}}]</assistant_citations>'
         items = [("user", "Keep this instruction. " + quote), ("asst", "w" * 2500)]
