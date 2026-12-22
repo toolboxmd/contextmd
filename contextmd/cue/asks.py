@@ -3,7 +3,9 @@
     contextmd-asks init   [--sidecar PATH]                  create the schema
     contextmd-asks seed   SEED_JSON [--sidecar PATH]        import the audited P2 seed as seed_v1_audited
     contextmd-asks generate DOCS_JSON --generator-id ID --model M --endpoint URL [--revision R] [--seed N]
-                                                            offline generation on loopback, candidate rows only
+                            [--allow-remote-endpoint] [--api-key-env NAME]
+                                                            offline generation, candidate rows only; loopback
+                                                            unless --allow-remote-endpoint
     contextmd-asks export [--sidecar PATH] [--dest PATH]    consistent ``.backup`` copy for sync (default PATH.new)
 
 One writer (this generator on rocky); Chromeria opens the synced copy read-only. Card fields are derived per
@@ -43,6 +45,8 @@ ASK_MIN, ASK_MAX = 12, 160
 LEAK_WINDOW = 85
 COUNTS = {"library": 5, "runbook": 4}  # asks per language; project libraries count as library
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
+_HOSTNAME = re.compile(r"[a-z0-9._-]+")  # urlsplit lowercases hostname; bracketed IPv6 is checked by urlsplit
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PLACEHOLDER = re.compile(r"\{(n|source|rel_path|title|headings|body)\}")
 
 SCHEMA = """
@@ -276,15 +280,35 @@ def render_prompt(source: str, rel_path: str, text: str, *, template: str | None
     return _PLACEHOLDER.sub(lambda m: values[m[1]], prompt_template() if template is None else template)
 
 
-def chat_url(endpoint: str) -> str:
-    """``<endpoint>/v1/chat/completions`` for a loopback http(s) endpoint; an endpoint ending in /v1 keeps it."""
+def chat_url(endpoint: str, *, allow_remote: bool = False) -> str:
+    """``<endpoint>/v1/chat/completions`` for an http(s) endpoint; an endpoint ending in /v1 keeps it.
+
+    The host must be loopback unless ``allow_remote`` is True. Either way the URL needs a host and a valid
+    port, and takes no credentials, query, fragment, whitespace or control characters.
+    """
+    if not isinstance(allow_remote, bool):
+        raise ValueError("--allow-remote-endpoint must be a boolean")
+    if not isinstance(endpoint, str):
+        raise ValueError("the generator endpoint must be text")
     u = urlsplit(endpoint)
     if u.scheme not in ("http", "https"):
         raise ValueError("the generator endpoint must be http or https")
-    if u.hostname not in LOOPBACK:
+    if not allow_remote and u.hostname not in LOOPBACK:
         raise ValueError("the generator endpoint must be loopback: doc text never leaves this host")
-    if u.username is not None or u.query or u.fragment:
+    if (u.username is not None or u.password is not None or u.query or u.fragment or "?" in endpoint
+            or "#" in endpoint):
         raise ValueError("the generator endpoint takes no credentials, query or fragment")
+    # urlsplit silently drops tab, CR and LF and strips leading spaces, so check the raw text.
+    if any(c.isspace() or not c.isprintable() for c in endpoint):
+        raise ValueError("the generator endpoint contains whitespace or control characters")
+    if not u.hostname:
+        raise ValueError("the generator endpoint needs a host")
+    if ":" not in u.hostname and not _HOSTNAME.fullmatch(u.hostname):
+        raise ValueError("the generator endpoint host is not a valid host name")
+    try:
+        u.port
+    except ValueError:
+        raise ValueError("the generator endpoint port is not valid") from None
     path = u.path.rstrip("/")
     path += "/chat/completions" if path.endswith("/v1") else "/v1/chat/completions"
     return urlunsplit((u.scheme, u.netloc, path, "", ""))
@@ -326,15 +350,40 @@ def _generation_options(max_tokens, no_thinking, retry_temperature, retry_seed) 
     return options
 
 
-def openai_chat(endpoint: str, model: str, seed: int, timeout: float = 600.0, *, max_tokens: int | None = None,
-                no_thinking: bool = False, retry_temperature: float | None = None, retry_seed: int | None = None):
-    """A completion function for a local OpenAI-compatible server (rocky's oMLX), temperature 0 on attempt 1.
+def _bearer_token(api_key_env: str | None) -> str | None:
+    """The API key in environment variable ``api_key_env``, or None. Errors name the variable, never the value."""
+    if api_key_env is None:
+        return None
+    if not isinstance(api_key_env, str) or not _ENV_NAME.fullmatch(api_key_env):
+        # Never echo the given text: a raw key pasted in place of a variable name would leak to stderr.
+        raise ValueError("--api-key-env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*)")
+    raw = os.environ.get(api_key_env)
+    if raw is None or not raw.strip():
+        raise ValueError(f"environment variable {api_key_env} is unset or empty")
+    token = raw.strip()
+    # CR or LF anywhere (even trailing) is refused, as is any control, inner whitespace or non-ASCII character.
+    if "\r" in raw or "\n" in raw or not all("\x21" <= c <= "\x7e" for c in token):
+        raise ValueError(f"environment variable {api_key_env} contains invalid header characters")
+    return token
 
-    ``endpoint`` is the server root or its ``/v1`` base (``http://127.0.0.1:8000/v1``). Never proxied, never
-    redirected.
+
+def openai_chat(endpoint: str, model: str, seed: int, timeout: float = 600.0, *, max_tokens: int | None = None,
+                no_thinking: bool = False, retry_temperature: float | None = None, retry_seed: int | None = None,
+                allow_remote: bool = False, api_key_env: str | None = None):
+    """A completion function for an OpenAI-compatible server (rocky's oMLX), temperature 0 on attempt 1.
+
+    ``endpoint`` is the server root or its ``/v1`` base (``http://127.0.0.1:8000/v1``). It must be loopback
+    unless ``allow_remote`` is True. With ``api_key_env``, the key is read from that environment variable now
+    (fail closed before any request) and sent as ``Authorization: Bearer``; it is never stored, logged or put
+    in an error. Never proxied, never redirected.
     """
     _generation_options(max_tokens, no_thinking, retry_temperature, retry_seed)
-    url = chat_url(endpoint)
+    url = chat_url(endpoint, allow_remote=allow_remote)
+    headers = {"Content-Type": "application/json"}
+    token = _bearer_token(api_key_env)
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    del token
     opener = _opener()
 
     def complete(prompt: str, attempt: int = 1) -> str:
@@ -347,7 +396,7 @@ def openai_chat(endpoint: str, model: str, seed: int, timeout: float = 600.0, *,
         if no_thinking:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         body = json.dumps(payload).encode()
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=body, headers=headers)
         with opener.open(req, timeout=timeout) as r:
             reply = json.loads(r.read())
         choices = reply.get("choices") if isinstance(reply, dict) else None
@@ -518,7 +567,11 @@ def main(argv=None) -> int:
     g.add_argument("docs_json", type=Path, help="list of {source, rel_path, blob_sha, text}")
     g.add_argument("--generator-id", required=True)
     g.add_argument("--model", required=True)
-    g.add_argument("--endpoint", required=True, help="loopback OpenAI-compatible server, e.g. rocky's oMLX")
+    g.add_argument("--endpoint", required=True, help="OpenAI-compatible server, e.g. rocky's oMLX (loopback unless "
+                   "--allow-remote-endpoint)")
+    g.add_argument("--allow-remote-endpoint", action="store_true",
+                   help="allow a non-loopback http(s) generator endpoint")
+    g.add_argument("--api-key-env", metavar="NAME", help="read a Bearer API key from this environment variable")
     g.add_argument("--revision")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--no-thinking", action="store_true", help="disable thinking in the model's chat template")
@@ -539,6 +592,11 @@ def main(argv=None) -> int:
         if ns.cmd == "export":
             print(json.dumps({"exported": str(export_backup(ns.sidecar, ns.dest))}))
             return 0
+        if ns.cmd == "generate":
+            # Endpoint and key checks fail closed before the sidecar is opened. Transport and auth are not part
+            # of the generator identity: they never reach generate() or params_json.
+            complete = openai_chat(ns.endpoint, ns.model, ns.seed, **options,
+                                   allow_remote=ns.allow_remote_endpoint, api_key_env=ns.api_key_env)
         with closing(connect(ns.sidecar)) as conn:
             if ns.cmd == "init":
                 out = {"sidecar": str(ns.sidecar)}
@@ -546,7 +604,6 @@ def main(argv=None) -> int:
                 out = import_seed(conn, ns.seed_json)
             else:
                 docs = json.loads(ns.docs_json.read_text())
-                complete = openai_chat(ns.endpoint, ns.model, ns.seed, **options)
                 out = generate(conn, docs, complete, ns.generator_id, ns.model, ns.revision, ns.seed,
                                prompt=ns.prompt or ns.prompt_version, **options)
     except (ValueError, OSError, sqlite3.Error) as exc:

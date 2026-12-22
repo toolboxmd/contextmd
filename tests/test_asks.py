@@ -1,7 +1,9 @@
 """The asks sidecar (#106): schema, audited seed import, candidate-only generator, leakage validator, export."""
 
+import contextlib
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -394,6 +396,47 @@ class GenerateTest(Sidecar):
                 asks.openai_chat(url, "m", 0)
         asks.openai_chat("http://127.0.0.1:8000", "m", 0)  # builds a client; nothing is sent
 
+    def test_remote_endpoint_is_opt_in(self):
+        remote = {"http://100.77.241.44:8317": "http://100.77.241.44:8317/v1/chat/completions",
+                  "http://100.77.241.44:8317/v1": "http://100.77.241.44:8317/v1/chat/completions",
+                  "https://api.example.com/v1": "https://api.example.com/v1/chat/completions",
+                  "https://API.Example.com:8443/v1/": "https://API.Example.com:8443/v1/chat/completions",
+                  "http://[fd7a:115c:a1e0::1]:8317/v1": "http://[fd7a:115c:a1e0::1]:8317/v1/chat/completions"}
+        for endpoint, want in remote.items():
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaisesRegex(ValueError, "^the generator endpoint must be loopback: doc text never "
+                                                        "leaves this host$"):
+                    asks.chat_url(endpoint)
+                with self.assertRaisesRegex(ValueError, "must be loopback"):
+                    asks.openai_chat(endpoint, "m", 0)
+                self.assertEqual(asks.chat_url(endpoint, allow_remote=True), want)
+                asks.openai_chat(endpoint, "m", 0, allow_remote=True)  # builds a client; nothing is sent
+        self.assertEqual(asks.chat_url("http://127.0.0.1:8000", allow_remote=True),
+                         "http://127.0.0.1:8000/v1/chat/completions")
+
+    def test_remote_endpoint_still_refuses_bad_urls(self):
+        bad = ["http:///v1", "https://", "http://", "http://:8317/v1", "file:///etc/hosts", "file://example.com/x",
+               "ftp://example.com/v1", "ws://example.com/v1", "example.com/v1", "//example.com/v1",
+               "https://user:pass@example.com/v1", "https://user@example.com/v1", "https://:pass@example.com/v1",
+               "https://example.com/v1?k=1", "https://example.com/v1?", "https://example.com/v1#x",
+               "https://example.com/v1#", "https://exa mple.com/v1", "https://example.com/v 1",
+               "https://exa\tmple.com/v1", "https://exa\nmple.com/v1", "https://example.com\r\n/v1",
+               " https://example.com/v1", "https://example.com/v1\x00", "https://example.com:99999/v1",
+               "https://example.com:port/v1", "https://example.com:1:2/v1", "https://exa%6Dple.com/v1",
+               "https://example.com\\@evil.com/v1", "https://[::1/v1"]
+        for url in bad:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    asks.chat_url(url, allow_remote=True)
+                with self.assertRaises(ValueError):
+                    asks.openai_chat(url, "m", 0, allow_remote=True)
+        for flag in (1, 0, "true", None, "False"):
+            with self.subTest(allow_remote=flag):
+                with self.assertRaisesRegex(ValueError, "^--allow-remote-endpoint must be a boolean$"):
+                    asks.chat_url("http://127.0.0.1:8000", allow_remote=flag)
+                with self.assertRaisesRegex(ValueError, "^--allow-remote-endpoint must be a boolean$"):
+                    asks.openai_chat("http://127.0.0.1:8000", "m", 0, allow_remote=flag)
+
     def test_v1_suffix_is_never_doubled(self):
         cases = {"http://127.0.0.1:8000": "http://127.0.0.1:8000/v1/chat/completions",
                  "http://127.0.0.1:8000/": "http://127.0.0.1:8000/v1/chat/completions",
@@ -512,6 +555,7 @@ class _Recorder(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.server.seen.append((self.command, self.path, body))
+        self.server.headers_seen.append(dict(self.headers))
         code, headers, payload = self.server.script(self)
         self.send_response(code)
         for k, v in headers.items():
@@ -536,7 +580,7 @@ class TransportTest(unittest.TestCase):
 
     def serve(self, script):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
-        server.seen, server.script = [], script
+        server.seen, server.headers_seen, server.script = [], [], script
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -667,6 +711,124 @@ class TransportTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, code)
                 self.assertEqual(len(server.seen), 1)
         self.assertEqual(sink.seen, [], "a redirect carried the prompt to another server")
+
+    SECRET = "sk-test-0123456789abcdef"
+
+    def test_api_key_env_sends_bearer_and_default_sends_none(self):
+        server, base = self.serve(lambda h: completion("ok"))
+        with mock.patch.dict(os.environ, {"TEST_ASK_KEY": self.SECRET, "PADDED_KEY": "  " + self.SECRET + "\t "}):
+            self.assertEqual(asks.openai_chat(base + "/v1", "m", 0)("p"), "ok")
+            self.assertEqual(asks.openai_chat(base, "m", 0, api_key_env="TEST_ASK_KEY")("p"), "ok")
+            with mock.patch.object(asks, "LOOPBACK", ()):  # the stub now counts as a remote host
+                with self.assertRaisesRegex(ValueError, "must be loopback"):
+                    asks.openai_chat(base, "m", 0, api_key_env="TEST_ASK_KEY")
+                complete = asks.openai_chat(base, "m", 0, allow_remote=True, api_key_env="PADDED_KEY")
+            self.assertEqual(complete("p"), "ok")
+        self.assertEqual(len(server.seen), 3)
+        first, keyed, padded = ({k.lower(): v for k, v in h.items()} for h in server.headers_seen)
+        self.assertNotIn("authorization", first)
+        self.assertEqual(keyed["authorization"], "Bearer " + self.SECRET)
+        self.assertEqual(padded["authorization"], "Bearer " + self.SECRET)
+        for _, _, body in server.seen:
+            self.assertNotIn(self.SECRET.encode(), body)
+        self.assertNotIn(self.SECRET, repr(vars(complete)) + repr(complete))
+
+    def test_api_key_env_fails_closed_without_leaking(self):
+        server, base = self.serve(lambda h: self.fail("a request was sent"))
+        values = {"EMPTY_KEY": "", "BLANK_KEY": " \t ", "CR_KEY": self.SECRET + "\r", "LF_KEY": "a\n" + self.SECRET,
+                  "CRLF_KEY": self.SECRET + "\r\nX-Evil: 1", "INNER_KEY": "sk test", "CTRL_KEY": self.SECRET + "\x01",
+                  "UNICODE_KEY": self.SECRET + "\u0105"}
+        env = {k: v for k, v in os.environ.items() if k != "UNSET_ASK_KEY"}
+        env.update(values)
+        with mock.patch.dict(os.environ, env, clear=True):
+            for name in ("UNSET_ASK_KEY", *values):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(ValueError, f"^environment variable {name} ") as ctx:
+                        asks.openai_chat(base, "m", 0, api_key_env=name)
+                    self.assertNotIn(self.SECRET, str(ctx.exception))
+                    self.assertNotIn("sk", str(ctx.exception).removeprefix(f"environment variable {name}"))
+            for name in ("BAD NAME", "FOO=BAR", "", " TEST", "1KEY", "KEY-1", self.SECRET, "A\nB", 5, b"KEY"):
+                with self.subTest(name=name):
+                    with self.assertRaisesRegex(ValueError, "^--api-key-env must be an environment variable name"
+                                                            ) as ctx:
+                        asks.openai_chat(base, "m", 0, api_key_env=name)
+                    self.assertNotIn(self.SECRET, str(ctx.exception))
+        self.assertEqual(server.seen, [])
+
+    def test_redirects_are_refused_with_remote_and_key(self):
+        sink, sink_base = self.serve(lambda h: completion("stolen"))
+        with mock.patch.dict(os.environ, {"TEST_ASK_KEY": self.SECRET}), mock.patch.object(asks, "LOOPBACK", ()):
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(code=code):
+                    server, base = self.serve(lambda h, code=code: (
+                        code, {"Location": sink_base + "/v1/chat/completions"}, b""))
+                    complete = asks.openai_chat(base + "/v1", "m", 0, allow_remote=True, api_key_env="TEST_ASK_KEY")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        complete("PROMPT")
+                    self.assertEqual(ctx.exception.code, code)
+                    self.assertNotIn(self.SECRET, str(ctx.exception))
+                    self.assertEqual(len(server.seen), 1)
+                    self.assertEqual(server.headers_seen[0]["Authorization"], "Bearer " + self.SECRET)
+        self.assertEqual(sink.seen, [], "a redirect carried the prompt or the key to another server")
+
+    def run_main(self, *args):
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            code = asks.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_generate_cli_remote_endpoint_and_api_key_env(self):
+        good = completion(json.dumps({"asks_pl": PL, "asks_en": EN}))
+        server, base = self.serve(lambda h: good)
+        with tempfile.TemporaryDirectory() as tmp:
+            docs, db = Path(tmp) / "docs.json", Path(tmp) / "s.sqlite"
+            docs.write_text(json.dumps(GenerateTest.DOCS[1:]))
+            cmd = ["generate", str(docs), "--sidecar", str(db), "--generator-id", "remote", "--model", "m"]
+            env = {k: v for k, v in os.environ.items() if k != "TEST_ASK_KEY"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                for args, want in ((["--endpoint", "http://100.77.241.44:8317/v1"], "must be loopback"),
+                                   (["--endpoint", "http://100.77.241.44:8317/v1", "--api-key-env", "TEST_ASK_KEY"],
+                                    "must be loopback"),
+                                   (["--endpoint", "https://u:p@example.com/v1", "--allow-remote-endpoint"],
+                                    "takes no credentials"),
+                                   (["--endpoint", base, "--api-key-env", "TEST_ASK_KEY"],
+                                    "environment variable TEST_ASK_KEY is unset or empty"),
+                                   (["--endpoint", base, "--api-key-env", self.SECRET],
+                                    "--api-key-env must be an environment variable name")):
+                    with self.subTest(args=args):
+                        code, out, err = self.run_main(*cmd, *args)
+                        self.assertEqual((code, out), (1, ""))
+                        self.assertTrue(err.startswith("contextmd-asks generate: "), err)
+                        self.assertIn(want, err)
+                        self.assertNotIn(self.SECRET, err)
+                        self.assertFalse(db.exists(), "a refused client still opened the sidecar")
+                self.assertEqual(server.seen, [])
+            with mock.patch.dict(os.environ, {"TEST_ASK_KEY": self.SECRET}), mock.patch.object(asks, "LOOPBACK", ()):
+                code, out, err = self.run_main(*cmd, "--endpoint", base + "/v1")
+                self.assertEqual(code, 1)
+                self.assertIn("must be loopback", err)
+                code, out, err = self.run_main(*cmd, "--endpoint", base + "/v1", "--allow-remote-endpoint",
+                                               "--api-key-env", "TEST_ASK_KEY", "--max-tokens", "64")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"written": 1, "existing": 0, "skipped": 0})
+            self.assertNotIn(self.SECRET, out + err)
+            self.assertEqual(len(server.seen), 1)
+            self.assertEqual(server.headers_seen[0]["Authorization"], "Bearer " + self.SECRET)
+            self.assertEqual(json.loads(server.seen[0][2])["max_tokens"], 64)
+            conn = sqlite3.connect(db)
+            try:
+                (params,), = conn.execute("SELECT params_json FROM generator WHERE generator_id = 'remote'")
+                dump = "\n".join(conn.iterdump()).encode()
+            finally:
+                conn.close()
+            self.assertEqual(json.loads(params), {"temperature": 0, "seed": 0, "max_body_chars": asks.MAX_BODY_CHARS,
+                                                  "ask_chars": [asks.ASK_MIN, asks.ASK_MAX],
+                                                  "leak_window": asks.LEAK_WINDOW, "counts": asks.COUNTS,
+                                                  "max_tokens": 64})
+            for needle in (self.SECRET, "TEST_ASK_KEY", "allow_remote", "api_key", "Bearer"):
+                self.assertNotIn(needle, params)
+                self.assertNotIn(needle.encode(), dump)
+                self.assertNotIn(needle.encode(), db.read_bytes())
 
     def test_generate_over_http_skips_bad_replies_and_continues(self):
         tmp = tempfile.TemporaryDirectory()

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.0] - 2026-12-22
+
+### Added
+
+- `contextmd-asks generate --allow-remote-endpoint` accepts a non-loopback `http` or `https` generator endpoint, such as a Tailscale CLIProxyAPI. URLs that have credentials, a query, a fragment, no host, an invalid port, whitespace or control characters are still refused. Requests still never use a proxy and never follow a redirect. `--api-key-env NAME` reads a key from that environment variable when the client is built and sends it as `Authorization: Bearer`. It fails closed if the name is invalid, or if the value is unset, blank or contains CR, LF or other non-header characters. Errors name only the variable. Neither flag reaches `generator.params_json`, and the key is never put on argv, logged or stored. The defaults stay loopback-only with no `Authorization` header. Endpoint and key errors now stop the run before the sidecar is opened (#115).
+
 ## [1.9.1] - 2026-12-22
 
 ### Added
