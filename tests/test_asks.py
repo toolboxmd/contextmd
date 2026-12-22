@@ -378,6 +378,27 @@ class GenerateTest(Sidecar):
                 self.assertEqual(self.conn.execute("SELECT rel_path, status FROM asks WHERE generator_id = ?",
                                                    (f"g{n}",)).fetchall(), [("deploys.md", "candidate")])
 
+    def test_lone_surrogate_in_ask_retries_then_skips_and_continues(self):
+        bad = json.dumps({"asks_pl": PL[:4], "asks_en": [EN[0] + "\ud800", *EN[1:4]]})
+        calls = {"runbook": 0, "library": 0}
+
+        def complete(prompt):
+            kind = "runbook" if "Title: oMLX" in prompt else "library"
+            calls[kind] += 1
+            return bad if kind == "runbook" else self.reply(5)
+
+        logs = []
+        out = asks.generate(self.conn, self.DOCS, complete, "g-surrogate", "m", log=logs.append)
+        self.assertEqual(out, {"written": 1, "existing": 0, "skipped": 1})
+        self.assertEqual(calls, {"runbook": 2, "library": 1})
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["reason"], "ask is not valid UTF-8")
+        self.assertEqual(
+            self.conn.execute("SELECT rel_path, status FROM asks WHERE generator_id = ?",
+                              ("g-surrogate",)).fetchall(),
+            [("deploys.md", "candidate")],
+        )
+
     def test_a_failure_then_a_good_reply_writes_the_doc(self):
         replies = iter([TimeoutError(), self.reply(4), self.reply(5)])
 

@@ -153,6 +153,10 @@ def validate_asks(obj, kind: str, body: str) -> tuple[list[str], list[str]]:
             raise AskError(f"asks_{lang} must be a list of text")
         kept = []
         for raw in group:
+            try:
+                raw.encode("utf-8")
+            except UnicodeEncodeError:
+                raise AskError("ask is not valid UTF-8")
             ask = " ".join(raw.split())
             if not ASK_MIN <= len(ask) <= ASK_MAX:
                 raise AskError(f"ask length outside {ASK_MIN} to {ASK_MAX}")

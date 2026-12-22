@@ -49,8 +49,10 @@ def load_encoder():
     if hashlib.sha256(path.read_bytes()).hexdigest() != TOKENIZER_SHA:
         raise AssertionError("unexpected reranker tokenizer")
     tok = Tokenizer.from_file(str(path))
-    tok.no_truncation()
-    tok.no_padding()
+    if hasattr(tok, "no_truncation"):
+        tok.no_truncation()
+    if hasattr(tok, "no_padding"):
+        tok.no_padding()
     return lambda s: tok.encode(s, add_special_tokens=False).ids
 
 
