@@ -14,6 +14,7 @@ import ctypes
 import importlib.util
 import inspect
 import sys
+import threading
 from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
@@ -82,6 +83,11 @@ except ImportError:  # pragma: no cover - allows CPU-only hosts/tests to import 
 MODELS = {"qwen3-4b": ("Qwen/Qwen3-Reranker-4B", "22e683669bc0f0bd69640a1354a6d0aebcfeede5")}
 MAX_WINDOW_TOKENS = 6144  # newest window tokens kept; the current message is last
 MAX_TOKENS = 12288  # one packed sequence
+PRE = ("<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and "
+       "the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
+       "<|im_start|>user\n")
+DOCUMENT = "\n<Document>: "
+ASSISTANT = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 
 
 class _DocCache:
@@ -258,22 +264,44 @@ class Scorer:
         else:
             self._decoder = torch.compile(m.model, dynamic=True) if compile else m.model
         self.causal = m
-        enc = lambda s: self.tok.encode(s, add_special_tokens=False)
-        self.enc = enc
-        self.pre = enc("<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and "
-                       "the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n"
-                       "<|im_start|>user\n")
-        self.head = enc(f"<Instruct>: {instruction}\n<Query>: ")
-        self.suf = enc("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        self._init_text(lambda s: self.tok.encode(s, add_special_tokens=False), instruction, max_doc_cache)
         self.yes, self.no = self.tok.convert_tokens_to_ids("yes"), self.tok.convert_tokens_to_ids("no")
+
+    @classmethod
+    def text_only(cls, enc, instruction: str, max_doc_cache: int = MAX_DOC_CACHE) -> "Scorer":
+        """A tokenizer-only scorer for offline sizing and tests: prefix, doc and count work; score does not."""
+        self = cls.__new__(cls)
+        self._init_text(enc, instruction, max_doc_cache)
+        return self
+
+    def _init_text(self, enc, instruction: str, max_doc_cache: int) -> None:
+        # Single-threaded initialization. Afterwards the only self.enc call is _enc_raw, and its only callers
+        # are the three single-acquisition critical sections below: count, prefix and doc.
+        self._tok_lock = threading.Lock()
+        self.enc = enc
+        self.instruction = instruction
+        self.pre = enc(PRE)
+        self.head = enc(f"<Instruct>: {instruction}\n<Query>: ")
+        self.suf = enc(ASSISTANT)
         self._docs = _DocCache(max_doc_cache)
 
+    def _enc_raw(self, text):
+        """Unlocked encode. Callers hold _tok_lock; no locked method calls another."""
+        return self.enc(text)
+
+    def count(self, text) -> int:
+        """Raw token count of text. Never reads or writes the doc cache."""
+        with self._tok_lock:
+            return len(self._enc_raw(text))
+
     def doc(self, text):
-        return self._docs.get_or_encode(text, lambda t: self.enc(f"\n<Document>: {t}") + self.suf)
+        with self._tok_lock:
+            return self._docs.get_or_encode(text, lambda t: self._enc_raw(DOCUMENT + t) + self.suf)
 
     def prefix(self, window):
         """The prefix tokens and whether the window was cut from its oldest end."""
-        w = self.enc(window)
+        with self._tok_lock:
+            w = self._enc_raw(window)
         cut = len(w) > MAX_WINDOW_TOKENS
         if cut:
             w = w[-MAX_WINDOW_TOKENS:]
@@ -316,10 +344,10 @@ class Scorer:
         w = self.causal.lm_head.weight[[self.yes, self.no]]
         return _logit_difference(h[0, last], w)
 
-    def score(self, window: str, docs: list[str]) -> tuple[list[float], dict]:
-        """One score per doc, plus the input sizes for the log."""
+    def score(self, window: str, docs: list[str], pre=None) -> tuple[list[float], dict]:
+        """One score per doc, plus the input sizes for the log. ``pre`` is ``prefix(window)`` if already built."""
         with torch.inference_mode():
-            pre, cut = self.prefix(window)
+            pre, cut = self.prefix(window) if pre is None else pre
             room = MAX_TOKENS - len(pre)
             chunks, cur, n = [], [], 0
             for j, d in enumerate(docs):

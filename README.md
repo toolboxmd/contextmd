@@ -411,6 +411,22 @@ The unit sets `TORCHINDUCTOR_CACHE_DIR` and `TORCHINDUCTOR_FX_GRAPH_CACHE=1`
 for restart reuse. The example config supplies the same defaults when
 running manually. Keep the cache private to the service user (mode `0700`).
 
+Requests whose entries carry a structured `card` take the V2 routing path
+(`contextmd/cue/routing.py`, [#106](https://github.com/toolboxmd/contextmd/issues/106)).
+The service is the only card renderer: it validates every entry, flattens and
+redacts each field, renders the `<card>`, shrinks it to at most 90 wrapped
+tokens and admits cards in the order received while the pack fits one
+12,288-token sequence. A card request it cannot serve gets one HTTP 400
+naming the entry before the GPU gate. Requests without cards are answered
+exactly as before, and `/health` is unchanged.
+
+The asks sidecar (`~/.local/share/contextmd/knowledge-sidecar.sqlite`,
+`bin/contextmd-asks`) holds synthetic search asks per document version for
+Stage 1. `seed` imports the audited P2 seed as `seed_v1_audited`;
+`generate` writes `candidate` rows only, from a loopback model server;
+`export` writes a consistent `.backup` copy (`.new`) for sync. Sidecar files
+and exports are never committed to a repository.
+
 | Canonical source | Deployed copy on bestia | Mode |
 | --- | --- | --- |
 | `bin/contextmd-cue`, `contextmd/` | `~/.local/share/contextmd-cue/app/` | files `0644`, launcher `0755` |

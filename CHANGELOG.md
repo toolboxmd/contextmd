@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.7.0] - 2026-12-22
+
+### Added
+
+- Cue renders V2 routing cards itself for requests whose entries carry a `card`: whole-request validation, fixpoint secret redaction, the 90-token shrink and stateless admission into one 12,288-token sequence, with a single tokenizer lock. Requests without cards are unchanged. An asks sidecar adds the audited seed import, a candidate-only generator, an exhaustive leakage check and a backup export (#106)
+
 ## [1.6.0] - 2026-12-21
 
 ### Added

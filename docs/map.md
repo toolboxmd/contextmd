@@ -80,6 +80,10 @@ flowchart TB
         %% RL: #14
         CU["Cue: trained model reads situation text with SDPA or FlexAttention"]
         %% CU: #101 #99 #13 #4 PR #36 toolboxmd/chromeria PR #227
+        RC["Routing cards: Cue renders, redacts, bounds and admits V2 cards"]
+        %% RC: #106
+        AK["Asks sidecar: seeded and generated search asks per document version"]
+        %% AK: #106
         DB["Decide and budget: dedupe, byte cap, once per epoch"]
         %% DB: #3 #11
         IN["Inject into agent, log and receipt"]
@@ -129,6 +133,8 @@ flowchart TB
         IN --> FL
         FL --- GD
         WF -.-> CU
+        RC -.-> CU
+        AK -.-> RL
         GH -.-> CU
         IN --> SI & SR
         SP --> SR
