@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Run the Stage-2 calibration tool from this checkout or its deployed copy, from any working directory."""
+
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from contextmd.cue.calibrate import main
+
+if __name__ == "__main__":  # the grid search's worker processes import this file again
+    raise SystemExit(main())

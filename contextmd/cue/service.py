@@ -35,6 +35,13 @@ null when the entry has no text id. The reply adds
 
 Requests without cards are answered exactly as before.
 
+Stage-2 contract echo (#108): a variant may name ``stage2_contract`` (e.g. ``"cue-score/2"``) and ``policies``
+together in ``service.json``: either one calibrated policy tuple ``{policy_id, adapter, backend, instruction_sha,
+procedure_min, library_min, library_inline_min, runbook_min}`` or a non-empty object of named tuples. Both are
+validated when the variant loads (an invalid value, or one of the two without the other, is ``ValueError``), and
+card-bearing replies then add ``stage2_contract`` and ``policies`` exactly as configured. Replies to requests
+without cards, the card reply of a variant without them and ``/health`` do not change.
+
 Optional pinned entries bypass pruning and leave the full top-K budget for other entries.
 The window is built here (``window.py``), because its format belongs to the adapter. Requests run one at a time on
 the GPU; one still waiting when its deadline passes is dropped, not run. Windows exist only in memory: nothing about
@@ -45,10 +52,13 @@ callers. Deploys and rollbacks are appended to the deployments log.
 
 from __future__ import annotations
 
+import copy
 import datetime
 import heapq
 import json
+import math
 import os
+import re
 import select
 import socket
 import subprocess
@@ -90,6 +100,90 @@ class Variant:
             raise ValueError("prefilter_top_k must be a non-negative integer or null")
         else:
             self.prefilter_top_k = raw_k
+        self.stage2_contract, self.policies = _stage2(vid, spec)
+
+    def stage2_fields(self) -> dict:
+        """The additive card-reply keys: fresh copies, so a reply can never change the variant."""
+        if self.stage2_contract is None:
+            return {}
+        return {"stage2_contract": self.stage2_contract, "policies": copy.deepcopy(self.policies)}
+
+
+POLICY_KEYS = ("policy_id", "adapter", "backend", "instruction_sha", "procedure_min", "library_min",
+               "library_inline_min", "runbook_min")
+POLICY_THRESHOLDS = ("procedure_min", "library_min", "library_inline_min", "runbook_min")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _clean_text(value) -> bool:
+    """A non-empty name: text, not only whitespace, with no control, surrogate or line-separator code point."""
+    return isinstance(value, str) and bool(value.strip()) and not any(
+        ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or 0xD800 <= ord(c) <= 0xDFFF or c in "\u2028\u2029"
+        for c in value)
+
+
+def _clean_name(value) -> bool:
+    """``_clean_text`` without surrounding whitespace: ``" p1"`` and ``"p1"`` must never be two names."""
+    return _clean_text(value) and value == value.strip()
+
+
+def _finite(value) -> bool:
+    """A finite non-boolean number; an integer too large for a float is not one (never OverflowError)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def validate_policy(policy, where: str = "policy") -> dict:
+    """One calibrated policy tuple, exactly the eight ``knowledge.json`` keys, or ValueError. Nothing is coerced."""
+    if not isinstance(policy, dict):
+        raise ValueError(f"{where} must be an object")
+    keys = set(policy)
+    if keys != set(POLICY_KEYS):
+        missing, extra = sorted(set(POLICY_KEYS) - keys), sorted(keys - set(POLICY_KEYS))
+        raise ValueError(f"{where} needs exactly {', '.join(POLICY_KEYS)} (missing {missing}, extra {extra})")
+    for key in ("policy_id", "adapter"):
+        if not _clean_name(policy[key]):
+            raise ValueError(f"{where}.{key} must be non-empty text without control characters or surrounding "
+                             "whitespace")
+    if not isinstance(policy["backend"], str) or policy["backend"] not in ("sdpa", "flex"):
+        raise ValueError(f"{where}.backend must be sdpa or flex")
+    sha = policy["instruction_sha"]
+    if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+        raise ValueError(f"{where}.instruction_sha must be 64 lowercase hex digits")
+    for key in POLICY_THRESHOLDS:
+        if not _finite(policy[key]):
+            raise ValueError(f"{where}.{key} must be a finite number")
+    if not policy["library_min"] < policy["library_inline_min"]:
+        raise ValueError(f"{where}.library_min must be below library_inline_min")
+    return policy
+
+
+def _stage2(vid: str, spec: dict):
+    """``(stage2_contract, policies)`` of a variant, both None when neither is configured. Raises ValueError."""
+    has_contract, has_policies = "stage2_contract" in spec, "policies" in spec
+    if not has_contract and not has_policies:
+        return None, None
+    if has_contract != has_policies:
+        raise ValueError(f"{vid}: stage2_contract and policies are configured together or not at all")
+    contract, policies = spec["stage2_contract"], spec["policies"]
+    if not _clean_name(contract):
+        raise ValueError(f"{vid}: stage2_contract must be non-empty text without control characters or "
+                         "surrounding whitespace")
+    if not isinstance(policies, dict) or not policies:
+        raise ValueError(f"{vid}: policies must be one policy object or a non-empty object of named policies")
+    if "policy_id" in policies:  # one tuple; a name can never be policy_id, since its value would be an object
+        validate_policy(policies, f"{vid}: policies")
+    else:
+        for name, policy in policies.items():
+            if not _clean_name(name):
+                raise ValueError(f"{vid}: policy names must be non-empty text without control characters or "
+                                 "surrounding whitespace")
+            validate_policy(policy, f"{vid}: policies[{name!r}]")
+    return contract, copy.deepcopy(policies)
 
 
 def _moment_priority(kind: str | None) -> int:
@@ -398,6 +492,7 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 if not isinstance(instruction, str):
                     instruction = variant.spec.get("instruction")
                 out.update(plan.reply_fields(instruction))
+                out.update(variant.stage2_fields())
             self.reply(200, out)
 
         def log_message(self, *args):  # no access log: windows and moments stay off this host's disk

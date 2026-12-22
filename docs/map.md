@@ -84,6 +84,8 @@ flowchart TB
         %% RC: #106
         AK["Asks sidecar: seeded and generated search asks per document version"]
         %% AK: #106
+        CA["Stage-2 calibration: four thresholds, flex vs bf16 parity, policy block"]
+        %% CA: #108
         DB["Decide and budget: dedupe, byte cap, once per epoch"]
         %% DB: #3 #11
         IN["Inject into agent, log and receipt"]
@@ -135,6 +137,8 @@ flowchart TB
         WF -.-> CU
         RC -.-> CU
         AK -.-> RL
+        CU -.->|paired live scores| CA
+        CA -.->|policy thresholds| DB
         GH -.-> CU
         IN --> SI & SR
         SP --> SR
