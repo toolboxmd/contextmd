@@ -472,11 +472,12 @@ and `contextmd-calibrate` refuses cascade variants.
 The asks sidecar (`~/.local/share/contextmd/knowledge-sidecar.sqlite`,
 `bin/contextmd-asks`) holds synthetic search asks per document version for
 Stage 1. `seed` imports the audited P2 seed as `seed_v1_audited`;
-`generate` writes `candidate` rows only, from a loopback model server;
+`generate` writes `candidate` rows only, from a model server;
 `export` writes a consistent `.backup` copy (`.new`) for sync. Sidecar files
-and exports are never committed to a repository. The generator endpoint is
-an `http` or `https` URL on `127.0.0.1`, `::1` or `localhost`, given as the
-server root or its `/v1` base (`http://127.0.0.1:8000/v1`). Requests never
+and exports are never committed to a repository. By default the generator
+endpoint is an `http` or `https` URL on `127.0.0.1`, `::1` or `localhost`,
+given as the server root or its `/v1` base (`http://127.0.0.1:8000/v1`).
+Requests never
 use a proxy and never follow a redirect. Replies must be strict JSON (no code
 fence). A document whose completion fails twice (refused output, timeout,
 transport error, non-text reply) is logged by path and skipped, and the run
@@ -492,6 +493,14 @@ The first attempt always uses temperature 0 and `--seed` (default 0).
 The single retry repeats those settings unless you override either with
 `--retry-temperature F` (0 to 2 inclusive) or `--retry-seed N`. Use a new
 `--generator-id` when you change the prompt bytes or generation settings.
+
+Pass `--allow-remote-endpoint` to use a non-loopback `http` or `https`
+endpoint (`http://100.77.241.44:8317/v1`). The rules on credentials, query,
+fragment, proxy and redirect still apply. `--api-key-env NAME` sends the
+value of environment variable `NAME` as `Authorization: Bearer`. A raw key is
+never accepted on argv. The variable must be set, must not be blank and must
+not contain CR or LF. Errors name only the variable. The key is never logged
+or stored, and neither flag changes `generator.params_json`.
 
 | Canonical source | Deployed copy on bestia | Mode |
 | --- | --- | --- |

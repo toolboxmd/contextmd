@@ -83,7 +83,7 @@ flowchart TB
         RC["Routing cards: Cue renders, redacts, bounds and admits V2 cards"]
         %% RC: #106
         AK["Asks sidecar: seeded and generated search asks per document version"]
-        %% AK: #113 #106
+        %% AK: #115 #113 #106
         CA["Stage-2 calibration: four thresholds, flex vs bf16 parity, policy block"]
         %% CA: #108
         DB["Decide and budget: dedupe, byte cap, once per epoch"]
