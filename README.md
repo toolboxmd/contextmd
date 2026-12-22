@@ -482,6 +482,17 @@ fence). A document whose completion fails twice (refused output, timeout,
 transport error, non-text reply) is logged by path and skipped, and the run
 continues.
 
+`bin/contextmd-asks generate` uses the original `v1` prompt by default. Choose
+`--prompt-version v3` for shorter operational asks or `--prompt PATH` for a
+custom UTF-8 template. For models that support it, `--no-thinking` sets
+`chat_template_kwargs.enable_thinking` to `false`. Use `--max-tokens N` to
+cap each completion at a positive number of tokens.
+
+The first attempt always uses temperature 0 and `--seed` (default 0).
+The single retry repeats those settings unless you override either with
+`--retry-temperature F` (0 to 2 inclusive) or `--retry-seed N`. Use a new
+`--generator-id` when you change the prompt bytes or generation settings.
+
 | Canonical source | Deployed copy on bestia | Mode |
 | --- | --- | --- |
 | `bin/contextmd-cue`, `contextmd/` | `~/.local/share/contextmd-cue/app/` | files `0644`, launcher `0755` |

@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.9.1] - 2026-12-22
+
+### Added
+
+- `contextmd-asks generate` can disable thinking, cap completion tokens, vary the retry temperature and seed, and use the bundled v3 prompt or a custom template. The generator records active options and the prompt hash. Defaults still use v1 (#113).
+
+### Fixed
+
+- A missing or null completion `content` now raises `AskError` with a safe reason for the retry and skip log (#113).
+
 ## [1.9.0] - 2026-12-22
 
 ### Added
