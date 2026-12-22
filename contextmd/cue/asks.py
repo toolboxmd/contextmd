@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import inspect
 import json
+import math
 import os
 import re
 import sqlite3
@@ -25,6 +27,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit, urlunsplit
 
@@ -34,6 +37,7 @@ DEFAULT_SIDECAR = Path("~/.local/share/contextmd/knowledge-sidecar.sqlite")
 SEED_GENERATOR = "p2_v1_seed"
 STATUSES = ("seed_v1_audited", "candidate", "promoted", "rejected")
 PROMPT = Path(__file__).with_name("asks_prompt_v1.txt")
+PROMPTS = {"v1": PROMPT, "v3": PROMPT.with_name("asks_prompt_v3.txt")}
 MAX_BODY_CHARS = 6000
 ASK_MIN, ASK_MAX = 12, 160
 LEAK_WINDOW = 85
@@ -235,12 +239,20 @@ def import_seed(conn: sqlite3.Connection, seed_path: Path | str, now: float | No
 
 # ---- offline generator --------------------------------------------------------------------------------
 
-def prompt_template() -> str:
-    return PROMPT.read_text()
+def _prompt_bytes(path_or_version: Path | str) -> bytes:
+    if isinstance(path_or_version, Path):
+        return path_or_version.read_bytes()
+    if path_or_version not in PROMPTS:
+        raise ValueError(f"unknown prompt version: {path_or_version}")
+    return PROMPTS[path_or_version].read_bytes()
 
 
-def prompt_sha() -> str:
-    return hashlib.sha256(PROMPT.read_bytes()).hexdigest()
+def prompt_template(path_or_version: Path | str = "v1") -> str:
+    return _prompt_bytes(path_or_version).decode("utf-8")
+
+
+def prompt_sha(path_or_version: Path | str = "v1") -> str:
+    return hashlib.sha256(_prompt_bytes(path_or_version)).hexdigest()
 
 
 def parts(rel_path: str, text: str) -> tuple[str, list[str], str]:
@@ -255,13 +267,13 @@ def parts(rel_path: str, text: str) -> tuple[str, list[str], str]:
     return " ".join(title.split()), headings, body
 
 
-def render_prompt(source: str, rel_path: str, text: str) -> str:
+def render_prompt(source: str, rel_path: str, text: str, *, template: str | None = None) -> str:
     """The prompt for one document, filled in one pass: text inside a value is never expanded again."""
     title, headings, body = parts(rel_path, text)
     values = {"n": str(COUNTS["runbook" if source == "runbook" else "library"]), "source": source,
               "rel_path": rel_path, "title": title,
               "headings": "\n".join("- " + h for h in headings) or "(none)", "body": body[:MAX_BODY_CHARS]}
-    return _PLACEHOLDER.sub(lambda m: values[m[1]], prompt_template())
+    return _PLACEHOLDER.sub(lambda m: values[m[1]], prompt_template() if template is None else template)
 
 
 def chat_url(endpoint: str) -> str:
@@ -291,21 +303,62 @@ def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
-def openai_chat(endpoint: str, model: str, seed: int, timeout: float = 600.0):
-    """A completion function for a local OpenAI-compatible server (rocky's oMLX), temperature 0.
+def _generation_options(max_tokens, no_thinking, retry_temperature, retry_seed) -> dict:
+    """Only active options belong in the generator identity, including explicit zero retry settings."""
+    options = {}
+    if max_tokens is not None:
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+            raise ValueError("--max-tokens must be a positive integer")
+        options["max_tokens"] = max_tokens
+    if not isinstance(no_thinking, bool):
+        raise ValueError("--no-thinking must be a boolean")
+    if no_thinking:
+        options["no_thinking"] = True
+    if retry_temperature is not None:
+        if (not isinstance(retry_temperature, float) or not math.isfinite(retry_temperature)
+                or not 0.0 <= retry_temperature <= 2.0):
+            raise ValueError("--retry-temperature must be a finite float from 0 to 2")
+        options["retry_temperature"] = retry_temperature
+    if retry_seed is not None:
+        if not isinstance(retry_seed, int) or isinstance(retry_seed, bool):
+            raise ValueError("--retry-seed must be an integer")
+        options["retry_seed"] = retry_seed
+    return options
+
+
+def openai_chat(endpoint: str, model: str, seed: int, timeout: float = 600.0, *, max_tokens: int | None = None,
+                no_thinking: bool = False, retry_temperature: float | None = None, retry_seed: int | None = None):
+    """A completion function for a local OpenAI-compatible server (rocky's oMLX), temperature 0 on attempt 1.
 
     ``endpoint`` is the server root or its ``/v1`` base (``http://127.0.0.1:8000/v1``). Never proxied, never
     redirected.
     """
+    _generation_options(max_tokens, no_thinking, retry_temperature, retry_seed)
     url = chat_url(endpoint)
     opener = _opener()
 
-    def complete(prompt: str) -> str:
-        body = json.dumps({"model": model, "temperature": 0, "seed": seed,
-                           "messages": [{"role": "user", "content": prompt}]}).encode()
+    def complete(prompt: str, attempt: int = 1) -> str:
+        temperature = retry_temperature if attempt >= 2 and retry_temperature is not None else 0
+        req_seed = retry_seed if attempt >= 2 and retry_seed is not None else seed
+        payload = {"model": model, "temperature": temperature, "seed": req_seed,
+                   "messages": [{"role": "user", "content": prompt}]}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if no_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        body = json.dumps(payload).encode()
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         with opener.open(req, timeout=timeout) as r:
-            content = json.loads(r.read())["choices"][0]["message"]["content"]
+            reply = json.loads(r.read())
+        choices = reply.get("choices") if isinstance(reply, dict) else None
+        if not isinstance(choices, list):
+            raise AskError("completion choices must be a list")
+        if not choices:
+            raise AskError("IndexError")  # Preserve the logged reason for an empty choices list.
+        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if not isinstance(msg, dict):
+            raise AskError("completion message is not an object")
+        content = msg.get("content")
         if not isinstance(content, str):
             raise AskError("completion content is not text")
         return content
@@ -345,8 +398,23 @@ def _reason(exc: BaseException) -> str:
     return str(exc) if isinstance(exc, AskError) else type(exc).__name__
 
 
+def _with_attempt(complete):
+    """Adapt legacy one-argument callbacks once, without mistaking a completion failure for an arity error."""
+    try:
+        signature = inspect.signature(complete)
+        attempt = signature.parameters.get("attempt")
+        if attempt is not None and attempt.kind == inspect.Parameter.POSITIONAL_ONLY:
+            signature.bind("", 1)
+            return complete
+        signature.bind("", attempt=1)
+    except (TypeError, ValueError):
+        return lambda prompt, attempt: complete(prompt)
+    return lambda prompt, attempt: complete(prompt, attempt=attempt)
+
+
 def generate(conn: sqlite3.Connection, docs, complete, generator_id: str, model: str, revision: str | None = None,
-             seed: int = 0, now=time.time, log=None) -> dict:
+             seed: int = 0, now=time.time, log=None, *, prompt: Path | str | None = None, max_tokens: int | None = None,
+             no_thinking: bool = False, retry_temperature: float | None = None, retry_seed: int | None = None) -> dict:
     """Generate asks for each doc ({source, rel_path, blob_sha, text}) and store them as ``candidate`` rows.
 
     Each doc gets one retry after any completion failure (``COMPLETION_ERRORS``: refused output, timeout,
@@ -357,10 +425,15 @@ def generate(conn: sqlite3.Connection, docs, complete, generator_id: str, model:
     if generator_id == SEED_GENERATOR:
         raise ValueError(f"{SEED_GENERATOR} is reserved for the audited seed")
     log = log or (lambda rec: print(json.dumps(rec), file=sys.stderr))
+    options = _generation_options(max_tokens, no_thinking, retry_temperature, retry_seed)
+    # Pin and render the same snapshot even if a custom prompt file changes during the run.
+    raw = _prompt_bytes("v1" if prompt is None else prompt)
+    template = raw.decode("utf-8")
+    complete_attempt = _with_attempt(complete)
     with conn:
-        _put_generator(conn, generator_id, model, revision, prompt_sha(),
+        _put_generator(conn, generator_id, model, revision, hashlib.sha256(raw).hexdigest(),
                        {"temperature": 0, "seed": seed, "max_body_chars": MAX_BODY_CHARS,
-                        "ask_chars": [ASK_MIN, ASK_MAX], "leak_window": LEAK_WINDOW, "counts": COUNTS})
+                        "ask_chars": [ASK_MIN, ASK_MAX], "leak_window": LEAK_WINDOW, "counts": COUNTS, **options})
     stats = {"written": 0, "existing": 0, "skipped": 0}
     for d in docs:
         source, rel, blob, text = d["source"], d["rel_path"], d["blob_sha"], d["text"]
@@ -376,11 +449,11 @@ def generate(conn: sqlite3.Connection, docs, complete, generator_id: str, model:
             continue
         kind = "runbook" if source == "runbook" else "library"
         body = parts(rel, text)[2]
-        prompt = render_prompt(source, rel, text)
+        rendered = render_prompt(source, rel, text, template=template)
         result = None
         for attempt in (1, 2):
             try:
-                result = validate_asks(_parse(complete(prompt)), kind, body)
+                result = validate_asks(_parse(complete_attempt(rendered, attempt)), kind, body)
                 break
             except COMPLETION_ERRORS as exc:
                 if attempt == 2:
@@ -448,22 +521,34 @@ def main(argv=None) -> int:
     g.add_argument("--endpoint", required=True, help="loopback OpenAI-compatible server, e.g. rocky's oMLX")
     g.add_argument("--revision")
     g.add_argument("--seed", type=int, default=0)
+    g.add_argument("--no-thinking", action="store_true", help="disable thinking in the model's chat template")
+    g.add_argument("--max-tokens", type=int, metavar="N", help="positive completion token limit per attempt")
+    g.add_argument("--retry-temperature", type=float, metavar="F", help="temperature from 0 to 2 on retry only")
+    g.add_argument("--retry-seed", type=int, metavar="N", help="override the seed on retry only")
+    prompts = g.add_mutually_exclusive_group()
+    prompts.add_argument("--prompt-version", choices=PROMPTS, default="v1", help="bundled prompt (default: v1)")
+    prompts.add_argument("--prompt", type=Path, metavar="PATH", help="custom UTF-8 prompt template")
     sub.choices["export"].add_argument("--dest", type=Path)
     ns = ap.parse_args(argv)
+    if ns.cmd == "generate":
+        try:
+            options = _generation_options(ns.max_tokens, ns.no_thinking, ns.retry_temperature, ns.retry_seed)
+        except ValueError as exc:
+            g.error(str(exc))
     try:
         if ns.cmd == "export":
             print(json.dumps({"exported": str(export_backup(ns.sidecar, ns.dest))}))
             return 0
-        conn = connect(ns.sidecar)
-        if ns.cmd == "init":
-            out = {"sidecar": str(ns.sidecar)}
-        elif ns.cmd == "seed":
-            out = import_seed(conn, ns.seed_json)
-        else:
-            docs = json.loads(ns.docs_json.read_text())
-            out = generate(conn, docs, openai_chat(ns.endpoint, ns.model, ns.seed), ns.generator_id, ns.model,
-                           ns.revision, ns.seed)
-        conn.close()
+        with closing(connect(ns.sidecar)) as conn:
+            if ns.cmd == "init":
+                out = {"sidecar": str(ns.sidecar)}
+            elif ns.cmd == "seed":
+                out = import_seed(conn, ns.seed_json)
+            else:
+                docs = json.loads(ns.docs_json.read_text())
+                complete = openai_chat(ns.endpoint, ns.model, ns.seed, **options)
+                out = generate(conn, docs, complete, ns.generator_id, ns.model, ns.revision, ns.seed,
+                               prompt=ns.prompt or ns.prompt_version, **options)
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"contextmd-asks {ns.cmd}: {exc}", file=sys.stderr)
         return 1

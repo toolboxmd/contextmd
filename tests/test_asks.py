@@ -23,6 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from contextmd.cue import asks  # noqa: E402
 
 BIN = Path(__file__).resolve().parents[1] / "bin" / "contextmd-asks"
+V1_SHA = "ccd3e4d993712d1d77fa55bdd40b1004fc01d5d6a7cce987f2ee944b4eb44c13"
+V3_SHA = "4f22ed510ac176467cb6c9505b91be65af1c96b4e95e196f3d86fd22904209cc"
 # Optional: the audited P2 seed (asks_all_248.json). Never committed; read only when this points at it.
 SEED = os.environ.get("CONTEXTMD_ASKS_SEED")
 
@@ -252,6 +254,99 @@ class GenerateTest(Sidecar):
         self.assertEqual(json.loads(gen[3])["temperature"], 0)
         self.assertEqual(json.loads(gen[3])["seed"], 7)
 
+    def test_bundled_prompts(self):
+        self.assertEqual(asks.prompt_sha(), V1_SHA)
+        self.assertEqual(asks.prompt_sha("v1"), V1_SHA)
+        self.assertEqual(asks.prompt_template(), asks.prompt_template("v1"))
+        self.assertEqual(asks.prompt_sha("v3"), V3_SHA)
+        template = asks.prompt_template("v3")
+        self.assertEqual(hashlib.sha256(template.encode()).hexdigest(), V3_SHA)
+        rendered = asks.render_prompt("library", "x.md", "# Setup\nDetails", template=template)
+        self.assertIn("exactly 5 asks in Polish", rendered)
+        self.assertIn("Title: Setup\n\nHeadings:\n- Setup", rendered)
+        self.assertIn("# Setup\nDetails", rendered)
+        for read in (asks.prompt_template, asks.prompt_sha):
+            with self.assertRaises(ValueError):
+                read("v2")
+            with self.assertRaises(OSError):
+                read(Path(self.tmp.name) / "missing.txt")
+
+    def test_generator_identity_pins_only_active_options(self):
+        base = {"temperature": 0, "seed": 0, "max_body_chars": 6000, "ask_chars": [12, 160],
+                "leak_window": 85, "counts": {"runbook": 4, "library": 5}}
+        options = {"max_tokens": 512, "no_thinking": True, "retry_temperature": 0.0, "retry_seed": 0}
+        for name, prompt, flags, sha in (("default", None, {}, V1_SHA), ("short", "v3", options, V3_SHA)):
+            asks.generate(self.conn, [], self.fail, name, "m", prompt=prompt, **flags)
+            row = self.conn.execute("SELECT prompt_sha, params_json FROM generator WHERE generator_id = ?",
+                                    (name,)).fetchone()
+            self.assertEqual(row, (sha, json.dumps({**base, **flags}, sort_keys=True, separators=(",", ":"))))
+        for key in ("prompt", *options):
+            changed = {"prompt": "v3", **options}
+            del changed[key]
+            with self.subTest(removed=key), self.assertRaisesRegex(ValueError, "different identity"):
+                asks.generate(self.conn, [], self.fail, "short", "m", **changed)
+
+    def test_custom_prompt_is_pinned_once_and_legacy_callback_retries(self):
+        path = Path(self.tmp.name) / "custom.txt"
+        raw = "Łódź {source} {n}\r\n{title}".encode()
+        path.write_bytes(raw)
+        self.assertEqual(asks.prompt_template(path), raw.decode())
+        self.assertEqual(asks.prompt_sha(path), hashlib.sha256(raw).hexdigest())
+        prompts = []
+        replies = iter(["bad", self.reply(4), self.reply(5)])
+
+        def complete(prompt):
+            prompts.append(prompt)
+            path.write_text("changed")
+            return next(replies)
+
+        out = asks.generate(self.conn, self.DOCS, complete, "custom", "m", prompt=path, retry_seed=2)
+        self.assertEqual(out["written"], 2)
+        self.assertEqual(prompts, ["Łódź runbook 4\r\noMLX"] * 2 + ["Łódź library 5\r\nDeploys"])
+        sha, = self.conn.execute("SELECT prompt_sha FROM generator").fetchone()
+        self.assertEqual(sha, hashlib.sha256(raw).hexdigest())
+        with self.assertRaisesRegex(ValueError, "different identity"):
+            asks.generate(self.conn, [], complete, "custom", "m", prompt=path, retry_seed=2)
+
+    def test_attempt_resets_and_callback_type_error_counts_as_one_failure(self):
+        seen = []
+
+        def complete(prompt, *, attempt=1):
+            seen.append(attempt)
+            if len(seen) == 1:
+                raise TypeError("inside completion")
+            return self.reply(4 if "exactly 4" in prompt else 5)
+
+        out = asks.generate(self.conn, self.DOCS, complete, "g", "m", log=self.fail)
+        self.assertEqual(out["written"], 2)
+        self.assertEqual(seen, [1, 2, 1])
+
+    def test_invalid_options_rejected_before_registration(self):
+        cases = {"max_tokens": [0, -1, True, 2.0, "1"], "no_thinking": [None, 0, 1, "false"],
+                 "retry_temperature": [True, 1, "1", -0.1, 2.1, float("inf"), float("nan")],
+                 "retry_seed": [False, 1.0, "0"]}
+        for key, values in cases.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        asks.openai_chat("http://localhost", "m", 0, **{key: value})
+                    with self.assertRaises(ValueError):
+                        asks.generate(self.conn, [], self.fail, "g", "m", **{key: value})
+        self.assertIsNone(self.conn.execute("SELECT * FROM generator").fetchone())
+
+    def test_generate_cli_invalid_flags(self):
+        sidecar = Path(self.tmp.name) / "unused.sqlite"
+        for args in (["--prompt-version", "v1", "--prompt", "p.txt"], ["--prompt-version", "v2"],
+                     ["--max-tokens", "0"], ["--max-tokens", "-1"], ["--retry-temperature", "nan"],
+                     ["--retry-temperature", "inf"], ["--retry-temperature", "-0.1"], ["--retry-temperature", "2.1"]):
+            with self.subTest(args=args):
+                done = subprocess.run([sys.executable, str(BIN), "generate", "docs.json", "--sidecar", str(sidecar),
+                                       "--generator-id", "g", "--model", "m", "--endpoint", "http://localhost", *args],
+                                      capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn(args[0], done.stderr)
+        self.assertFalse(sidecar.exists())
+
     def test_body_is_cut_at_6000(self):
         doc = dict(self.DOCS[1], text="---\nname: X\n---\n" + "y" * 5990 + "END" + "z" * 100)
         prompt = asks.render_prompt(doc["source"], doc["rel_path"], doc["text"])
@@ -456,6 +551,66 @@ class TransportTest(unittest.TestCase):
         sent = json.loads(server.seen[0][2])
         self.assertEqual(sent, {"model": "gemma", "temperature": 0, "seed": 7,
                                 "messages": [{"role": "user", "content": "PROMPT"}]})
+
+    def test_malformed_completions_are_ask_errors(self):
+        bad_content = [{"choices": [{"message": msg}]} for msg in ({}, {"content": None}, {"content": []})]
+        bad_shape = [None, {}, {"choices": {}}, {"choices": []}, {"choices": [None]},
+                     {"choices": [{}]}, {"choices": [{"message": "wrong"}]}]
+        replies = iter(bad_content + bad_shape)
+        _, base = self.serve(lambda h: (200, {}, json.dumps(next(replies)).encode()))
+        complete = asks.openai_chat(base, "m", 7)
+        for reply in bad_content:
+            with self.subTest(reply=reply), self.assertRaisesRegex(asks.AskError, "^completion content is not text$"):
+                complete("prompt")
+        for reply in bad_shape:
+            with self.subTest(reply=reply), self.assertRaises(asks.AskError):
+                complete("prompt")
+
+    def test_retry_overrides_are_independent(self):
+        server, base = self.serve(lambda h: completion("ok"))
+        for options, temperature, seed in (({}, 0, 7), ({"retry_seed": 0}, 0, 0), ({"retry_temperature": 2.0}, 2.0, 7)):
+            complete = asks.openai_chat(base, "m", 7, **options)
+            complete("prompt", attempt=2)
+            sent = json.loads(server.seen[-1][2])
+            self.assertEqual((sent["temperature"], sent["seed"]), (temperature, seed))
+            self.assertNotIn("chat_template_kwargs", sent)
+            self.assertNotIn("max_tokens", sent)
+
+    def test_generate_cli_retries_missing_content_and_records_wire_options(self):
+        good = completion(json.dumps({"asks_pl": PL, "asks_en": EN}))
+        replies = iter([(200, {}, b'{"choices":[{"message":{}}]}'), good, good])
+        server, base = self.serve(lambda h: next(replies))
+        with tempfile.TemporaryDirectory() as tmp:
+            docs, db, custom = (Path(tmp) / name for name in ("docs.json", "s.sqlite", "prompt.txt"))
+            docs.write_text(json.dumps(GenerateTest.DOCS[1:]))
+            custom.write_text("Ask about {title}")
+            cmd = [sys.executable, str(BIN), "generate", str(docs), "--sidecar", str(db), "--model", "m",
+                   "--endpoint", base, "--seed", "7", "--generator-id"]
+            done = subprocess.run([*cmd, "short", "--no-thinking", "--max-tokens", "512", "--retry-seed", "0",
+                                   "--retry-temperature", "0.4", "--prompt-version", "v3"],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout), {"written": 1, "existing": 0, "skipped": 0})
+            first, retry = [json.loads(body) for _, _, body in server.seen]
+            self.assertEqual((first["temperature"], first["seed"]), (0, 7))
+            self.assertEqual(first["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertEqual(first["max_tokens"], 512)
+            self.assertIn("short, realistic search asks", first["messages"][0]["content"])
+            self.assertEqual(retry, dict(first, temperature=0.4, seed=0))
+            conn = sqlite3.connect(db)
+            try:
+                sha, params = conn.execute("SELECT prompt_sha, params_json FROM generator").fetchone()
+                self.assertEqual(sha, V3_SHA)
+                self.assertLessEqual({"max_tokens": 512, "no_thinking": True, "retry_temperature": 0.4,
+                                      "retry_seed": 0}.items(), json.loads(params).items())
+            finally:
+                conn.close()
+            done = subprocess.run([*cmd, "custom", "--prompt", str(custom)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            sent = json.loads(server.seen[-1][2])
+            self.assertEqual(sent["messages"][0]["content"], "Ask about Deploys")
+            self.assertNotIn("chat_template_kwargs", sent)
+            self.assertNotIn("max_tokens", sent)
 
     def test_proxy_settings_are_never_used(self):
         proxy = socket.socket()

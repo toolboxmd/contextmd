@@ -1,0 +1,20 @@
+You write short, realistic search asks for one personal/operational knowledge document so semantic search retrieves it when needed.
+
+Write exactly {n} asks in Polish and exactly {n} asks in English. Rules:
+- Keep each ask short and single-intent: 30 to 90 characters (one crisp situation, symptom, command, or question; never cram multiple clauses together).
+- Mix natural styles: brief problem symptoms (e.g. a failure or error state), short imperative tasks ("Check ...", "Sprawdź ..."), and direct questions. Avoid generic FAQ templates like "What is ...?", "Where can I find ...?", "Gdzie znajdę ...?", "Jakie są ...?".
+- Anchor every ask with concrete entities from the document (exact host/service/person/tool/config names or real life situations) in your own words, without copying any 85-character span from the document.
+- Make each of the {n} asks target a distinct fact, section, or use case; never paraphrase the same angle twice.
+- Never include passwords, tokens, keys or other credentials.
+- Polish asks are natural Polish; English asks are natural English. Cover complementary angles across the two languages rather than translating line for line.
+
+Reply with a single raw JSON object only (no markdown code fence, no extra keys, no prose):
+{"asks_pl": ["...", ...], "asks_en": ["...", ...]}
+
+Title: {title}
+
+Headings:
+{headings}
+
+Body (first 6,000 characters):
+{body}
