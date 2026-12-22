@@ -898,6 +898,127 @@ class EligibleSupportTest(unittest.TestCase):
         self.assertEqual(C.support_split(fam), ({0, 1, 3}, {2}))
 
 
+def dynamic_family(f, combo, s0, s1, half="calibration"):
+    """Two hooks of one epoch whose positives for each boundary in ``combo`` appear only at hook 1. Without the
+    pointer boundary (1), hook 0 already holds a grade-2 inline Library pair, so only the inline boundary is dynamic."""
+    h0, h1 = [], []
+    if 0 in combo:
+        h0.append(proc(f"d{f}", 0))
+        h1.append(proc(f"d{f}", 2))
+    if combo & {1, 2}:
+        inline = "Inline body of d." if 2 in combo else None
+        h0.append(lib(f"d{f}", 0 if 1 in combo else 2, inline=inline))
+        h1.append(lib(f"d{f}", 3 if 2 in combo else 2, inline=inline))
+    if 3 in combo:
+        h0.append(rb(f"d{f}", 0))
+        h1.append(rb(f"d{f}", 2))
+    ws = [win(f"w-{f}-{i}", f, half, h, session=f"s-{f}", seq=i) for i, h in enumerate((h0, h1))]
+    return ws, {w["window_id"]: dict.fromkeys((c["id"] for c in w["candidates"]), s)
+                for w, s in zip(ws, (s0, s1))}
+
+
+def dynamic_fuzz(seed, grid, n_fams=6):
+    """Families of two or three hooks in one epoch that reuse ids of every type with fresh grades, so dynamic
+    support spans types; most are budget-free, some are not."""
+    rng = random.Random(seed)
+    windows, scores = [], {}
+    for f in range(n_fams):
+        big = rng.random() < 0.25
+        inline = [rng.random() < 0.6 for _ in range(3)]
+        pool = [("procedure", i) for i in range(2)] + [("library", i) for i in range(3)] + \
+               [("runbook", i) for i in range(2)]
+        for h in range(rng.choice((2, 3))):
+            cands, s = [], {}
+            for kind, i in rng.sample(pool, rng.randint(2, len(pool))):
+                g = rng.choice((0, 0, 1, 2, 3))
+                size = rng.randint(300, 1900) if big else rng.randint(5, 60)
+                c = (proc(i, g, "p" * size) if kind == "procedure" else
+                     lib(i, g, inline=("i" * size) if inline[i] else None) if kind == "library" else rb(i, g))
+                cands.append(c)
+                r = rng.random()
+                s[c["id"]] = rng.choice(grid) if r < 0.3 else round(rng.uniform(grid[0] - 0.7, grid[-1] + 0.7), 3)
+            wid = f"d{f}h{h}"
+            windows.append(win(wid, f"dfam{f}", "calibration", cands, session=f"ds{f}", run=f"dr{f}-{h}", seq=h))
+            scores[wid] = s
+    return families(dataset(windows), scores)
+
+
+def first_difference(fast, brute):
+    """None when two tabulations agree, else the first differing pair (cheap to report on any grid)."""
+    fast, brute = list(fast), list(brute)
+    if len(fast) != len(brute):
+        return ("lengths", len(fast), len(brute))
+    return next(((a, b) for a, b in zip(fast, brute) if a != b), None)
+
+
+CROSS_TYPE = ({0, 1}, {0, 2}, {0, 3}, {1, 3}, {2, 3})
+TYPE_OF = {0: "procedure", 1: "library", 2: "library", 3: "runbook"}
+
+
+class CrossTypeSupportTest(unittest.TestCase):
+    """R2-B1 (Neon Blocking #1, Astra seed 27): a budget-free per-type support replay counts only the boundaries
+    it owns. Types held at inf there deliver nothing, so their later positives looked eligible and were counted a
+    second time on top of their own replay."""
+
+    def test_every_cross_type_dynamic_combination(self):
+        for combo in CROSS_TYPE:
+            for grid in SMALL_GRIDS:
+                for s0 in (grid[0] - 1, grid[1], grid[2] + 0.2, grid[-1] + 1):
+                    for s1 in (grid[0] - 1, grid[1], grid[2] + 0.2, grid[-1] + 1):
+                        ws, s = dynamic_family("x", combo, s0, s1)
+                        (fam,) = families(dataset(ws), s)
+                        with self.subTest(combo=combo, grid=grid, s0=s0, s1=s1):
+                            self.assertEqual(C.support_split(fam)[1], combo)
+                            self.assertTrue(all(C.budget_free(p) for p in C.components(fam)))
+                            fast = list(C.tabulate([fam], grid))
+                            self.assertIsNone(first_difference(fast, C.tabulate_brute([fam], grid)))
+                            for _, c in fast:  # one family supports a boundary at most once
+                                self.assertTrue(all(c[C.SUPPORT_F + b] in (0, 1) for b in range(4)), c)
+
+    def test_astra_seed_27(self):
+        grid = SMALL_GRIDS[2]
+        fams = random_families(27, grid=grid)
+        self.assertTrue(any(len({TYPE_OF[b] for b in C.support_split(f)[1]}) > 1 for f in fams))
+        self.assertIsNone(first_difference(C.tabulate(fams, grid), C.tabulate_brute(fams, grid)))
+
+    def test_multi_type_dynamic_fuzz(self):
+        seen = {"cross_free": 0, "cross_joint": 0}
+        for seed in range(20):
+            for grid in SMALL_GRIDS:
+                fams = dynamic_fuzz(seed, grid)
+                for f in fams:
+                    if len({TYPE_OF[b] for b in C.support_split(f)[1]}) > 1:
+                        free = all(C.budget_free(p) for p in C.components(f))
+                        seen["cross_free" if free else "cross_joint"] += 1
+                with self.subTest(seed=seed, grid=grid):
+                    self.assertIsNone(first_difference(C.tabulate(fams, grid), C.tabulate_brute(fams, grid)))
+        self.assertTrue(all(seen.values()), seen)
+
+    def test_a_multi_type_dynamic_family_end_to_end(self):
+        ds, flex, ref = good(100, 100)
+        ds, flex, ref = copy.deepcopy(ds), copy.deepcopy(flex), copy.deepcopy(ref)
+        h0, h1 = [proc("dyn", 0), lib("dyn", 0), rb("dyn", 0)], [proc("dyn", 2), lib("dyn", 2), rb("dyn", 2)]
+        for i, cands in enumerate((h0, h1)):
+            w = win(f"w-cal-dyn-{i}", "cal-dyn", "calibration", cands, session="s-cal-dyn", seq=i)
+            ds["windows"].append(w)
+            ref[w["window_id"]] = {c["id"]: BASE[c["grade"]] + jitter(w["window_id"], c["id"]) for c in cands}
+            flex[w["window_id"]] = {k: v + 0.001 for k, v in ref[w["window_id"]].items()}
+        cal = [w for w in C.parse_dataset(ds, T0) if w.half == "calibration"]
+        (fam,) = [f for f in C.prepare(cal, flex) if f.id == "cal-dyn"]
+        self.assertEqual(C.support_split(fam), (set(), {0, 1, 3}))
+        self.assertTrue(all(C.budget_free(p) for p in C.components(fam)))
+        self.assertIsNone(first_difference(C.tabulate([fam]), C.tabulate_brute([fam])))  # the contract grid
+        r = run(ds, flex, ref, profile="release")
+        self.assertTrue(r["passed"], r["failures"])
+        self.assertTrue(r["release_gate_passed"])
+        self.assertEqual({b: r["inputs"]["support"]["calibration"][b] for b in C.BOUNDARIES},
+                         {"procedure": 101, "library_pointer": 101, "library_inline": 100, "runbook": 101})
+        idx = tuple(C.GRID.index(r["chosen"][k]) for k in C.POLICY_KEYS[4:])
+        t = tuple(C.GRID[j] for j in idx)
+        self.assertEqual(dict(C.tabulate(C.prepare(cal, flex)))[idx], exact_counts(cal, flex, t))
+        self.assertEqual(exact_counts(cal, flex, t)[C.SUPPORT_F:C.SUPPORT_F + 4], [101, 101, 100, 101])
+
+
 class ViolationFeasibilityTest(unittest.TestCase):
     """Astra B3: a tuple whose earlier delivery leaves later exact-key bytes over the run cap is infeasible, and
     the search goes on to the best feasible tuple."""
@@ -1026,6 +1147,51 @@ class W4GuardTest(unittest.TestCase):
             edit(doc)
             with self.assertRaisesRegex(C.InputError, "names W4"):
                 C.parse_scores(doc, C.FLEX, windows, self.ds["dataset"], T0)
+
+    def test_score_entries(self):
+        """R2-B2: every field of every score entry is W4-checked, like the record around it."""
+        windows = C.parse_dataset(self.ds, T0)
+        for key, value in (("origin", "fromW4_dev"), ("source", "fromW4_dev"), ("dataset", "w4_splits.json"),
+                           ("split", "W4-dev"), ("tags", ["live", "liveW4-holdout"]), ("note", {"from": "w-4_holdout"}),
+                           ("W4_dev", "live")):
+            doc = scores_doc(C.FLEX, self.ds, self.flex)
+            doc["records"][0]["entries"][2][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(C.InputError, "entry 'library/x0.md' names W4"):
+                C.parse_scores(doc, C.FLEX, windows, self.ds["dataset"], T0)
+        doc = scores_doc(C.FLEX, self.ds, self.flex)
+        doc["records"][0]["entries"][2]["origin"] = "w40"  # not a marker
+        C.parse_scores(doc, C.FLEX, windows, self.ds["dataset"], T0)
+
+    def test_deep_metadata_never_recurses(self):
+        """Opus N: the W4 scan is iterative, so nesting past the recursion limit is scanned, not a crash."""
+        windows = C.parse_dataset(self.ds, T0)
+        for depth in (700, 1000, 5000):
+            v = "fromW4_dev"
+            for i in range(depth):
+                v = [v] if i % 2 else {"k": v}
+            self.assertTrue(C.names_w4(v), depth)
+            doc = scores_doc(C.FLEX, self.ds, self.flex)
+            doc["note"] = v
+            with self.subTest(depth=depth), self.assertRaisesRegex(C.InputError, "names W4"):
+                C.parse_scores(doc, C.FLEX, windows, self.ds["dataset"], T0)
+        clean = "w40"
+        for _ in range(5000):
+            clean = [clean]
+        self.assertFalse(C.names_w4(clean))
+        path = self.dir / "deep.json"  # near the JSON parser's own depth limit, read from a file
+        deep = "[" * 9000 + '"fromW4_dev"' + "]" * 9000
+        path.write_text(json.dumps({**scores_doc(C.FLEX, self.ds, self.flex), "note": "DEEP"})
+                        .replace('"DEEP"', deep))
+        with self.assertRaisesRegex(C.InputError, "names W4"):
+            C.parse_scores(C.load_json(path), C.FLEX, windows, self.ds["dataset"], T0)
+
+    def test_a_path_that_cannot_resolve_is_an_input_error(self):
+        """Astra: before Python 3.13 ``Path.resolve`` raises RuntimeError on a symlink loop."""
+        with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop from 'loop.json'")):
+            with self.assertRaisesRegex(C.InputError, "loop.json: cannot resolve the path .*Symlink loop"):
+                C.guard_path("loop.json")
+            with self.assertRaisesRegex(C.InputError, "cannot resolve the path"):
+                C._refuse_existing(self.dir / "policy.json")
 
     def test_paths_are_checked_resolved_before_reading(self):
         w4 = self.dir / "W4_dev"
@@ -1353,7 +1519,7 @@ class RunnerHardeningTest(unittest.TestCase):
             self.pair(flex, ref, torch=torch)
 
     def test_sequences_must_be_the_integer_one(self):
-        for bad in (True, 1.0 + 1e-9, "1", None, 2):
+        for bad in (True, 1.0, 1.0 + 1e-9, "1", None, 2):
             torch = FakeTorch()
             with self.subTest(sequences=bad), self.assertRaisesRegex(C.CalibrationError, "sequences, not 1"):
                 self.pair(*self.scorers(torch, sequences=bad), torch=torch)
@@ -1374,12 +1540,23 @@ class RunnerHardeningTest(unittest.TestCase):
             self.pair(flex, ref, ds=userless(live_dataset()), torch=torch)
         self.assertEqual((flex.calls, ref.calls), (0, 0))
 
+    def test_an_overflowing_request_number_names_its_window(self):
+        ds = live_dataset()
+        w = ds["windows"][2]
+        w["request"]["deadline_ms"] = 10 ** 400  # float() of it overflows in service.parse_request
+        w["input_sha"] = C.canonical_sha(w["request"])
+        torch = FakeTorch()
+        flex, ref = self.scorers(torch)
+        with self.assertRaisesRegex(C.InputError, "window 'w2': number out of range in the request"):
+            self.pair(flex, ref, ds=ds, torch=torch)
+        self.assertEqual((flex.calls, ref.calls), (0, 0))
+
     def config(self, d, cfg=None):
         path = Path(d) / "service.json"
         path.write_text(cfg if isinstance(cfg, str) else json.dumps(cfg or flex_config()))
         return path
 
-    def from_config(self, path, torch, events, ds=None):
+    def from_config(self, path, torch, events, ds=None, torch_module=None):
         def scorer(model, instruction, adapter, quant, compile, attention="sdpa"):
             role = "flex" if attention == "flex" else "ref"
             events.append(f"load {role}")
@@ -1398,7 +1575,8 @@ class RunnerHardeningTest(unittest.TestCase):
         with mock.patch.object(qwen, "Scorer", scorer), mock.patch.object(service, "_warmup", warm), \
                 mock.patch("gc.collect", lambda *a: (events.append("gc"), real(*a))[1]):
             return C.score_pair_from_config(path, "q4b-cloud-step64-w8a8c", "q4b-cloud-step64-bf16",
-                                            ds or live_dataset(), T0, torch_module=torch)
+                                            ds or live_dataset(), T0,
+                                            torch_module=torch if torch_module is None else torch_module)
 
     def test_missing_set_stance_is_refused_before_any_model_loads(self):
         events = []
@@ -1436,6 +1614,30 @@ class RunnerHardeningTest(unittest.TestCase):
         self.assertEqual(cleared, [[False], [False, False]])  # each scorer is gone before the cache is emptied
         self.assertEqual(out[C.FLEX]["digests"]["stance"], "fail_on_recompile")
         self.assertEqual(out[C.REF]["digests"]["recompiles"], 0)
+
+    def test_inductor_cache_is_configured_before_torch_imports(self):
+        """Neon Note 2: Inductor reads its cache settings at import, so they are set before ``qwen.torch`` loads."""
+        keys = ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE")
+        torch, seen = FakeTorch(), []
+
+        def lazy(name):  # stands in for the import of torch through contextmd.cue.qwen
+            if name != "torch":
+                raise AttributeError(name)
+            seen.append({k: os.environ.get(k) for k in keys})
+            return torch
+        real = qwen.__dict__.pop("torch")
+        qwen.__getattr__ = lazy
+        self.addCleanup(setattr, qwen, "torch", real)
+        self.addCleanup(delattr, qwen, "__getattr__")
+        cfg = flex_config()
+        self.assertEqual({k: cfg[k] for k in keys}, {"TORCHINDUCTOR_CACHE_DIR": "~/.cache/contextmd-cue/inductor",
+                                                     "TORCHINDUCTOR_FX_GRAPH_CACHE": "1"})
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ):
+            for k in keys:
+                os.environ.pop(k, None)
+            self.from_config(self.config(d, cfg), torch, [], torch_module=C._DEFAULT)
+        self.assertEqual(seen, [{"TORCHINDUCTOR_CACHE_DIR": os.path.expanduser("~/.cache/contextmd-cue/inductor"),
+                                 "TORCHINDUCTOR_FX_GRAPH_CACHE": "1"}])
 
     def test_unusable_configs_are_input_errors(self):
         cfg = flex_config()
@@ -1565,6 +1767,55 @@ class CliTest(unittest.TestCase):
         done = self.cli("--out-policy", str(same), "--report", str(self.dir / "." / "out.json"))
         self.assert_clean_exit_2(done, same, message="output paths collide")
         self.assertEqual(done.stdout, "")  # refused before calibrating: no report was printed
+
+    def test_outputs_differing_only_in_case_collide(self):
+        """R2-H2: on a case-insensitive filesystem OUT.json and out.json are one file; refused before any work."""
+        report, policy = self.dir / "OUT.json", self.dir / "out.json"
+        done = self.cli("--report", str(report), "--out-policy", str(policy))
+        self.assert_clean_exit_2(done, report, policy, message="output paths collide")
+        self.assertEqual(done.stdout, "")
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["dataset.json", "flex.json", "ref.json"])
+        done = self.cli("--report", str(self.dir / "Sub" / "r.json"), "--out-policy", str(self.dir / "sub" / "R.json"))
+        self.assert_clean_exit_2(done, message="output paths collide")
+
+    def test_non_list_request_entries_exit_2(self):
+        """R2-H1: a window request whose entries are not a list is unusable input, not a traceback."""
+        out = self.dir / "policy.json"
+        for bad in (None, 42, {}, "entries"):
+            ds = copy.deepcopy(self.ds)
+            w = ds["windows"][0]
+            w["request"] = {"items": [["user", "Deploy."]], "entries": bad}
+            w["input_sha"] = C.canonical_sha(w["request"])
+            self.paths["dataset"].write_text(json.dumps(ds))
+            with self.subTest(entries=bad):
+                self.assert_clean_exit_2(self.cli("--out-policy", str(out)), out,
+                                         message=f"window {w['window_id']!r}: request entries must be a list")
+
+    def test_symlink_loops_exit_2(self):
+        """Astra: ``ln -s loop.json loop.json`` as an input or an output is unusable input, not a traceback."""
+        loop = self.dir / "loop.json"
+        loop.symlink_to("loop.json")
+        out = self.dir / "policy.json"
+        self.paths["dataset"] = loop
+        self.assert_clean_exit_2(self.cli("--out-policy", str(out)), out, message="loop.json")
+        self.paths["dataset"] = self.dir / "dataset.json"
+        self.assert_clean_exit_2(self.cli("--out-policy", str(loop)), message="loop.json")
+
+    def test_w4_inside_a_score_entry_exits_2_without_a_policy(self):
+        """R2-B2, Astra's reproduction: the pilot passes untouched, so only the entry guard keeps the policy out."""
+        doc = scores_doc(C.FLEX, self.ds, self.flexs)
+        doc["records"][0]["entries"][2]["origin"] = "fromW4_dev"
+        doc["records"][0]["entries"][2]["source"] = "fromW4_dev"
+        self.paths["flex"].write_text(json.dumps(doc))
+        out, report = self.dir / "policy.json", self.dir / "report.json"
+        with self.assertRaisesRegex(C.InputError, "names W4"):
+            C.parse_scores(doc, C.FLEX, C.parse_dataset(self.ds, T0), self.ds["dataset"], T0)
+        self.assert_clean_exit_2(self.cli("--out-policy", str(out), "--report", str(report)), out, report,
+                                 message="names W4")
+        self.paths["flex"].write_text(json.dumps(scores_doc(C.FLEX, self.ds, self.flexs)))
+        done = self.cli("--out-policy", str(out))
+        self.assertEqual(done.returncode, 0, done.stderr)  # the same files without the marker pass
+        self.assertTrue(out.exists())
 
     def score_cli(self, config_text, dataset):
         cfg, ds = self.dir / "service.json", self.dir / "live.json"

@@ -53,6 +53,7 @@ import json
 import math
 import os
 import re
+import reprlib
 import sys
 import unicodedata
 from dataclasses import dataclass
@@ -182,19 +183,28 @@ def _fold(s: str) -> str:
 
 def names_w4(value) -> bool:
     """True when a value names W4 (``w4``, ``W4-dev``, ``w4_holdout``, ``w4_splits.json``, ``fromW4_dev``,
-    ``w-4_holdout``, fullwidth forms, ...)."""
-    if isinstance(value, str):
-        return _W4.search(_fold(value)) is not None
-    if isinstance(value, (list, tuple)):
-        return any(names_w4(v) for v in value)
-    if isinstance(value, dict):
-        return any(names_w4(k) or names_w4(v) for k, v in value.items())
+    ``w-4_holdout``, fullwidth forms, ...). Iterative, so nesting of any depth is scanned."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if _W4.search(_fold(v)) is not None:
+                return True
+        elif isinstance(v, (list, tuple)):
+            stack.extend(v)
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                stack.append(k)
+                stack.append(x)
     return False
+
+
+_SHORT = reprlib.Repr(maxlevel=4, maxstring=120, maxother=120)  # a bounded repr for deep or large values
 
 
 def _refuse_w4(value, where: str) -> None:
     if names_w4(value):
-        raise InputError(f"{where} names W4 ({value!r}); W4 dev and holdout are never calibration data")
+        raise InputError(f"{where} names W4 ({_SHORT.repr(value)}); W4 dev and holdout are never calibration data")
 
 
 def _guard_identity(obj: dict, where: str) -> None:
@@ -218,10 +228,18 @@ def _guard_provenance(obj: dict, where: str, required=()) -> None:
         _refuse_w4(v, f"{where}: {key}")
 
 
+def _resolve(path) -> Path:
+    """``Path.resolve``, with a symlink loop (a RuntimeError before Python 3.13) as an InputError."""
+    try:
+        return Path(path).resolve()
+    except RuntimeError as exc:
+        raise InputError(f"{path}: cannot resolve the path ({exc})") from exc
+
+
 def guard_path(path) -> None:
     """Refuse an input path that names W4, as given or resolved (relative paths inside a W4 directory and symlinks
     into one), before anything opens it."""
-    resolved = str(Path(path).resolve())
+    resolved = str(_resolve(path))
     for form in (str(path), resolved):
         if names_w4(form):
             raise InputError(f"{path}: the path names W4 ({form}); W4 dev and holdout are never calibration data")
@@ -317,7 +335,10 @@ def _candidate(c, where: str) -> tuple[Candidate, str]:
 def request_entries(request) -> tuple:
     """((id, type), ...) of a V2 card request: pinned entries are procedures, card entries their card type."""
     out = []
-    for e in request.get("entries", []) if isinstance(request, dict) else []:
+    entries = request.get("entries", []) if isinstance(request, dict) else []
+    if not isinstance(entries, list):
+        raise InputError("request entries must be a list")
+    for e in entries:
         if not isinstance(e, dict):
             raise InputError("request entries must be objects")
         card = e.get("card")
@@ -406,7 +427,11 @@ def parse_dataset(dataset, log_start_ts, *, require_halves: bool = True, assign:
         if "request" in w:
             if canonical_sha(w["request"]) != w["input_sha"]:
                 raise InputError(f"{where}: input_sha is not the digest of its request")
-            if sorted(request_entries(w["request"]), key=repr) != sorted(entries, key=repr):
+            try:
+                listed = request_entries(w["request"])
+            except InputError as exc:
+                raise InputError(f"{where}: {exc}") from exc
+            if sorted(listed, key=repr) != sorted(entries, key=repr):
                 raise InputError(f"{where}: candidates are not exactly the request's entries")
         windows.append(Window(w["window_id"], w["family_id"], w["session_id"], epoch, w["run_id"], w["seq"],
                               float(ts), half, w["input_sha"], tuple((r["key"], r["full"]) for r in reads),
@@ -544,6 +569,7 @@ def parse_scores(doc, role: str, windows: list[Window], dataset_name: str, log_s
         for e in es:
             if not isinstance(e, dict) or not isinstance(e.get("id"), str) or e.get("type") not in TYPES:
                 raise InputError(f"{where}: each entry needs an id and a type")
+            _refuse_w4(e, f"{where}: entry {e['id']!r}")
             if not _number(e.get("score")):
                 raise InputError(f"{where}: entry {e['id']!r} has no finite score (missing decision)")
             card_hash = e.get("card_hash")
@@ -1075,21 +1101,23 @@ def _add_support(cells: list, proc: list, lib: list, rb: list, n: int, family: F
     merged = Family(family.id, tuple(p.sessions[0] for p in parts), False)
     cuts = [_intervals(lv, n) for lv in _axis_levels(merged, grid)]
 
-    def bits(c) -> int:
-        return _pack([int(b in dynamic and c[3 * b] + c[3 * b + 2] > 0) for b in range(4)], SUPPORT_F)
+    def bits(c, owned) -> int:
+        # Only the boundaries this replay owns: a type held at inf here delivers nothing, so its later
+        # occurrences look eligible and its own replay already adds them.
+        return _pack([int(b in owned and c[3 * b] + c[3 * b + 2] > 0) for b in range(4)], SUPPORT_F)
     if not all(budget_free(p) for p in parts):
-        _add_joint(cells, n, merged, cuts, grid, lambda r: bits(r[0]))
+        _add_joint(cells, n, merged, cuts, grid, lambda r: bits(r[0], dynamic))
         return
     for b, axis, table, t in ((0, 0, proc, lambda v: (v, inf, inf, inf)), (3, 3, rb, lambda v: (inf, inf, inf, v))):
         if b in dynamic:
             for a, z in cuts[axis]:
-                v = bits(replay(merged, t(grid[a]))[0])
+                v = bits(replay(merged, t(grid[a]))[0], {b})
                 for j in range(a, z):
                     table[j] += v
     if dynamic & {1, 2}:
         for a, z in cuts[1]:
             for a2, z2 in cuts[2]:
-                v = bits(replay(merged, (inf, grid[a], grid[a2], inf))[0])
+                v = bits(replay(merged, (inf, grid[a], grid[a2], inf))[0], dynamic & {1, 2})
                 for jl in range(a, z):
                     for ji in range(a2, z2):
                         lib[jl * n + ji] += v
@@ -1616,6 +1644,8 @@ def _requests(dataset, windows: list[Window]) -> list:
             text = W.window(parsed["items"], m.get("kind") or "user_message", m.get("call"), m.get("output"))
         except routing.Rejected as exc:
             raise CalibrationError(f"window {w.id!r}: request rejected {exc.body}") from exc
+        except OverflowError as exc:
+            raise InputError(f"window {w.id!r}: number out of range in the request ({exc})") from exc
         except (ValueError, TypeError, KeyError, AttributeError) as exc:  # window.NoMessage is a ValueError
             raise CalibrationError(f"window {w.id!r}: {type(exc).__name__}: {exc}") from exc
         out.append((w, parsed["entries"], text))
@@ -1693,7 +1723,7 @@ def _score_window(scorer, role, meta, sha, w: Window, entries, text, routing) ->
         raise CalibrationError(f"{role} window {w.id!r}: {len(scores)} scores for {len(plan.selected)} entries "
                                "(missing decisions)")
     seq = info.get("sequences")
-    if isinstance(seq, bool) or seq != 1:
+    if not (isinstance(seq, int) and not isinstance(seq, bool) and seq == 1):
         raise CalibrationError(f"{role} window {w.id!r}: scored in {seq!r} sequences, not 1")
     hashes = {c.index: c.card_hash for c in plan.cards}
     listed = []
@@ -1749,13 +1779,14 @@ def score_pair_from_config(config_path, flex_id: str, ref_id: str, dataset, log_
         raise CalibrationError("both variants need the same text instruction")
     sha = instruction_sha(instruction)
     requests = _requests(dataset, windows)
-    if torch_module is _DEFAULT:
-        from .qwen import torch as torch_module
-    stances = {role: _stance(torch_module, metas[role], role) for role in ROLES}
+    # Inductor reads these at import time, so they are set before torch loads. Unit environment takes precedence.
     for key in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE"):
         if key in cfg:
             val = str(cfg[key])
             os.environ.setdefault(key, os.path.expanduser(val) if key == "TORCHINDUCTOR_CACHE_DIR" else val)
+    if torch_module is _DEFAULT:
+        from .qwen import torch as torch_module
+    stances = {role: _stance(torch_module, metas[role], role) for role in ROLES}
     from . import qwen
     out = {}
     for role in ROLES:
@@ -1825,13 +1856,17 @@ def _write_new(path, obj) -> None:
 
 
 def _refuse_existing(*paths) -> None:
-    """Outputs must be new and distinct, checked before any work: never overwrite, never write one file twice."""
+    """Outputs must be new and distinct, checked before any work: never overwrite, never write one file twice.
+
+    Paths that differ only in case collide too: on a case-insensitive filesystem (the macOS and Windows defaults)
+    they are one file, so they are refused everywhere."""
     given = [p for p in paths if p is not None]
     for p in given:
         if Path(p).exists() or Path(str(p) + ".tmp").exists():
             raise InputError(f"{p} already exists; outputs are never overwritten")
-    resolved = [Path(p).resolve() for p in given]
-    if len(set(resolved)) != len(resolved):
+    resolved = [_resolve(p) for p in given]
+    folded = {str(r).casefold() for r in resolved}
+    if len(folded) != len(resolved):
         raise InputError(f"output paths collide ({', '.join(map(str, given))}); each output needs its own file")
 
 

@@ -501,8 +501,8 @@ grade of every candidate and the delivery state at that hook (reads since the
 last hook, blocked keys, exact-key bytes). The dataset holds transcript text:
 keep it on the machine and never commit it. W4 dev and holdout data are never
 inputs: a W4 marker (`w4`, `w4_dev`, `fromW4_dev`, `w-4_holdout`, fullwidth
-forms; not `w40`) in any provenance or identity field, score-file metadata or
-input path, as given or resolved through symlinks, is refused before the file
+forms; not `w40`) in any provenance or identity field, score-file metadata
+(every record and every score entry, at any depth) or input path, as given or resolved through symlinks, is refused before the file
 is read, as is any window received before `--log-start-ts`. Timestamps are
 epoch seconds; one above `1e11` (milliseconds) is refused. An entry id names
 one entry type in the whole dataset.
@@ -549,5 +549,5 @@ for a release one. The report records drift and flips on both halves,
 delivery metrics per boundary and per procedure, eligible support and every
 failed gate. Exit 0 writes the policy file; exit 1 (a failed gate) and exit 2
 (unusable input, with no traceback) write none. Outputs are never overwritten
-and must be distinct files. `--workers` spreads the search over processes with
+and must be distinct files; paths that differ only in case collide. `--workers` spreads the search over processes with
 identical results.
