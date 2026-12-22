@@ -3,8 +3,11 @@
 This runs only for /score requests in which at least one entry carries ``card``. Requests without one take
 the legacy path in ``service.py`` untouched. For card-bearing requests, in order, all before ``gate.acquire``:
 
-1. Wire validation, before any tokenization (``validate``). A violation rejects the whole request with
-   HTTP 400 naming the entry. These ceilings bound DoS cost; they are not the card bounds.
+1. Wire validation, before any tokenization (``validate``, called from ``service.parse_request`` in place of
+   the legacy entry checks). ``prefilter_top_k`` must be the literal integer 0 (absent, ``null``, ``false``
+   and any other number are refused). A violation rejects the whole request with HTTP 400 naming the entry
+   by ``id`` and ``index`` (``entry`` is null when the entry has no text id). These ceilings bound DoS cost;
+   they are not the card bounds.
 2. Flatten each text field with Python whitespace: ``" ".join(s.split())``.
 3. Redact ``title``, ``scope``, ``applies``, ``matched`` and the fallback ``doc`` with the overlap-complete
    fixpoint over the branches of ``SECRET`` (``redact``). The raw fallback ``doc`` is never logged or scored.
@@ -14,11 +17,15 @@ the legacy path in ``service.py`` untouched. For card-bearing requests, in order
 6. Shrink while the wrapped length ``count("\\n<Document>: " + card) + len(suf)`` exceeds 90: cut the
    variable field with the most tokens (first on ties) to 78% of its code points. An empty pick is HTTP 400
    ``card_envelope``. ``count`` never touches the doc cache; pinned entries are never touched.
-7. Cache only the final card: ``scorer.doc(card)`` once.
+7. Encode only the final card: ``scorer.doc(card)`` once. Its token list travels in the plan.
 
-Admission is stateless per request: ``fixed = len(prefix) + sum(len(doc(pinned)))``; ``fixed > 12,288`` is
-HTTP 400 ``fixed_pack_oversize``; otherwise knowledge cards are admitted in received order while the pack
-stays within 12,288 tokens, so every admitted request scores in one sequence.
+Admission is stateless per request. ``fixed = len(prefix) + sum(len(doc(pinned)))`` is computed first and
+``fixed > 12,288`` is HTTP 400 ``fixed_pack_oversize`` before any card is built or cached. Otherwise knowledge
+cards are admitted in received order while the pack stays within 12,288 tokens; admission stops at the first
+card that does not fit (no later card skips ahead), so every admitted request scores in one sequence. The
+plan carries the token list of every scored entry, and ``scorer.score(..., doc_tokens=plan.doc_tokens)``
+packs exactly those lists: in-gate scoring never encodes again and never reads the doc cache, so cache
+eviction between planning and scoring cannot change what is scored.
 """
 
 from __future__ import annotations
@@ -115,13 +122,39 @@ def carries_card(entries) -> bool:
     return any(isinstance(e, dict) and "card" in e for e in entries)
 
 
-def validate(entries: list[dict], prefilter_top_k) -> None:
-    """Wire validation of a card-bearing request (entries already passed the legacy checks)."""
+OMITTED = object()  # prefilter_top_k absent from the request
+
+
+def check_entries(entries: list) -> None:
+    """The legacy entry shape rules (``service.parse_request``), naming the entry by id and index."""
+    for i, e in enumerate(entries):
+        eid = e.get("id") if isinstance(e, dict) else None
+        name = eid if isinstance(eid, str) else None
+
+        def reject(reason, **detail):
+            raise Rejected("card_invalid", name, i, reason=reason, **detail)
+        if not isinstance(e, dict):
+            reject("entry is not an object")
+        if name is None:
+            reject("entry needs a text id", field="id")
+        doc = e.get("doc")
+        if not isinstance(doc, str) or not doc:
+            reject("entry needs a non-empty text doc", field="doc")
+        if len(doc) > MAX_DOC_CHARS:
+            reject(f"doc exceeds {MAX_DOC_CHARS} code points", field="doc")
+        if not isinstance(e.get("pinned", False), bool):
+            reject("pinned must be a boolean", field="pinned")
+
+
+def validate(entries: list, prefilter_top_k=OMITTED) -> None:
+    """Whole wire validation of a card-bearing request, before any tokenization. Raises Rejected."""
     def reject(reason, i=None, **detail):
         raise Rejected("card_invalid", None if i is None else entries[i]["id"], i, reason=reason, **detail)
 
-    if prefilter_top_k != 0:
-        reject("prefilter_top_k must be 0 when entries carry cards")
+    # bool is an int subclass and False == 0: only the literal integer 0 passes.
+    if isinstance(prefilter_top_k, bool) or type(prefilter_top_k) is not int or prefilter_top_k != 0:
+        reject("prefilter_top_k must be the integer 0 when entries carry cards")
+    check_entries(entries)
     cards = [i for i, e in enumerate(entries) if "card" in e]
     if len(cards) > MAX_CARDS:
         reject(f"at most {MAX_CARDS} card entries", cards[MAX_CARDS])
@@ -197,6 +230,7 @@ class Card:
     wrapped_tokens: int
     capped: bool
     doc: str  # the flattened, redacted fallback; never scored when the card renders
+    tokens: list = field(default_factory=list, repr=False)  # scorer.doc(text): what the packer reads
 
     @property
     def card_hash(self) -> str:
@@ -210,10 +244,12 @@ class Plan:
     pack_tokens: int
     selected: list[int]  # pinned entries and admitted cards, in received order
     docs: list[str]  # what the scorer reads for each selected entry
-    cards: list[Card]
+    cards: list[Card]  # every knowledge card of the request, admitted or not (card_meta)
     admitted: list[Card] = field(default_factory=list)
+    doc_tokens: list = field(default_factory=list, repr=False)  # the encoded suffix of each selected entry
 
     def reply_fields(self, instruction: str | None) -> dict:
+        """``card_meta`` covers every card; ``cards_capped`` counts admitted cards that were shortened."""
         return {
             "card_v1": True,
             "pack_tokens": self.pack_tokens,
@@ -227,28 +263,30 @@ class Plan:
 
 def build_card(i: int, e: dict, scorer) -> Card:
     text, capped = shrink(fields(e["card"]), scorer.count, len(scorer.suf), e["id"], i)
-    toks = scorer.doc(text)  # the one cache insert for this card; the in-gate packer gets a hit
-    return Card(i, e["id"], text, len(toks), capped, redact(flatten(e["doc"])))
+    toks = scorer.doc(text)  # the one encode and cache insert for this card
+    return Card(i, e["id"], text, len(toks), capped, redact(flatten(e["doc"])), toks)
 
 
 def plan(entries: list[dict], window: str, scorer) -> Plan:
     """Steps 2 to 7 and admission for a validated card-bearing request. Raises Rejected."""
-    cards = [build_card(i, e, scorer) for i, e in enumerate(entries) if not e.get("pinned", False)]
     pre = scorer.prefix(window)
     pinned = [i for i, e in enumerate(entries) if e.get("pinned", False)]
+    pinned_toks = [scorer.doc(entries[i]["doc"]) for i in pinned]
     prefix_tokens = len(pre[0])
-    pinned_tokens = sum(len(scorer.doc(entries[i]["doc"])) for i in pinned)
+    pinned_tokens = sum(len(t) for t in pinned_toks)
     fixed = prefix_tokens + pinned_tokens
-    if fixed > MAX_PACK_TOKENS:
+    if fixed > MAX_PACK_TOKENS:  # before any knowledge card is built, shrunk or cached
         raise Rejected("fixed_pack_oversize", prefix_tokens=prefix_tokens, pinned_tokens=pinned_tokens,
                        max_tokens=MAX_PACK_TOKENS)
+    cards = [build_card(i, e, scorer) for i, e in enumerate(entries) if not e.get("pinned", False)]
     total, admitted = fixed, []
     for c in cards:
         if total + c.wrapped_tokens > MAX_PACK_TOKENS:
-            break
+            break  # received order: a later, smaller card never skips ahead
         total += c.wrapped_tokens
         admitted.append(c)
-    by_index = {c.index: c.text for c in admitted}
-    selected = sorted(pinned + list(by_index))
-    docs = [by_index.get(i, entries[i]["doc"]) for i in selected]
-    return Plan(pre, fixed, total, selected, docs, cards, admitted)
+    chosen = dict(zip(pinned, zip((entries[i]["doc"] for i in pinned), pinned_toks)))
+    chosen.update((c.index, (c.text, c.tokens)) for c in admitted)
+    selected = sorted(chosen)
+    return Plan(pre, fixed, total, selected, [chosen[i][0] for i in selected], cards, admitted,
+                [chosen[i][1] for i in selected])

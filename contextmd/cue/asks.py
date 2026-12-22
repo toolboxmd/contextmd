@@ -16,13 +16,17 @@ and their exports are never committed to a repository. Doc text and asks are nev
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
 import sqlite3
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit, urlunsplit
 
 from .routing import SECRET
 
@@ -34,6 +38,8 @@ MAX_BODY_CHARS = 6000
 ASK_MIN, ASK_MAX = 12, 160
 LEAK_WINDOW = 85
 COUNTS = {"library": 5, "runbook": 4}  # asks per language; project libraries count as library
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+_PLACEHOLDER = re.compile(r"\{(n|source|rel_path|title|headings|body)\}")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS asks (source TEXT, rel_path TEXT, blob_sha TEXT, generator_id TEXT, asks_pl_json TEXT,
@@ -246,51 +252,103 @@ def parts(rel_path: str, text: str) -> tuple[str, list[str], str]:
 
 
 def render_prompt(source: str, rel_path: str, text: str) -> str:
+    """The prompt for one document, filled in one pass: text inside a value is never expanded again."""
     title, headings, body = parts(rel_path, text)
-    n = COUNTS["runbook" if source == "runbook" else "library"]
-    return (prompt_template().replace("{n}", str(n)).replace("{title}", title)
-            .replace("{headings}", "\n".join("- " + h for h in headings) or "(none)")
-            .replace("{body}", body[:MAX_BODY_CHARS]))
+    values = {"n": str(COUNTS["runbook" if source == "runbook" else "library"]), "source": source,
+              "rel_path": rel_path, "title": title,
+              "headings": "\n".join("- " + h for h in headings) or "(none)", "body": body[:MAX_BODY_CHARS]}
+    return _PLACEHOLDER.sub(lambda m: values[m[1]], prompt_template())
 
 
-def _loopback(url: str) -> None:
-    from urllib.parse import urlsplit
-    host = urlsplit(url).hostname
-    if host not in ("127.0.0.1", "localhost", "::1"):
+def chat_url(endpoint: str) -> str:
+    """``<endpoint>/v1/chat/completions`` for a loopback http(s) endpoint; an endpoint ending in /v1 keeps it."""
+    u = urlsplit(endpoint)
+    if u.scheme not in ("http", "https"):
+        raise ValueError("the generator endpoint must be http or https")
+    if u.hostname not in LOOPBACK:
         raise ValueError("the generator endpoint must be loopback: doc text never leaves this host")
+    if u.username is not None or u.query or u.fragment:
+        raise ValueError("the generator endpoint takes no credentials, query or fragment")
+    path = u.path.rstrip("/")
+    path += "/chat/completions" if path.endswith("/v1") else "/v1/chat/completions"
+    return urlunsplit((u.scheme, u.netloc, path, "", ""))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx: a redirect could carry the prompt (doc text) off loopback."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    # ProxyHandler({}) replaces the default handler, so http_proxy, HTTPS_PROXY, ALL_PROXY and the macOS
+    # system proxy are never consulted; the request goes straight to the loopback socket.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def openai_chat(endpoint: str, model: str, seed: int, timeout: float = 600.0):
-    """A completion function for a local OpenAI-compatible server (rocky's oMLX), temperature 0."""
-    import urllib.request
-    _loopback(endpoint)
-    url = endpoint.rstrip("/") + "/v1/chat/completions"
+    """A completion function for a local OpenAI-compatible server (rocky's oMLX), temperature 0.
+
+    ``endpoint`` is the server root or its ``/v1`` base (``http://127.0.0.1:8000/v1``). Never proxied, never
+    redirected.
+    """
+    url = chat_url(endpoint)
+    opener = _opener()
 
     def complete(prompt: str) -> str:
         body = json.dumps({"model": model, "temperature": 0, "seed": seed,
                            "messages": [{"role": "user", "content": prompt}]}).encode()
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())["choices"][0]["message"]["content"]
+        with opener.open(req, timeout=timeout) as r:
+            content = json.loads(r.read())["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise AskError("completion content is not text")
+        return content
 
     return complete
 
 
-def _parse(reply: str):
-    reply = reply.strip()
-    m = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", reply, re.S)
+def _reject_constant(name):
+    raise AskError("output is not strict JSON")
+
+
+def _no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise AskError("output is not strict JSON")
+    return dict(pairs)
+
+
+def _parse(reply):
+    """Strict JSON only: no code fence, no prose, no NaN or Infinity, no duplicate keys."""
+    if not isinstance(reply, str):
+        raise AskError("completion is not text")
     try:
-        return json.loads(m[1] if m else reply)
+        return json.loads(reply, parse_constant=_reject_constant, object_pairs_hook=_no_duplicates)
     except json.JSONDecodeError:
         raise AskError("output is not strict JSON") from None
+
+
+# A failure of one completion: refused output, transport (timeouts are OSError), HTTP framing, a reply of the
+# wrong shape or depth. One retry, then the doc is skipped and the run goes on.
+COMPLETION_ERRORS = (AskError, OSError, http.client.HTTPException, ValueError, TypeError, AttributeError,
+                     LookupError, RecursionError)
+
+
+def _reason(exc: BaseException) -> str:
+    """A skip reason that never carries doc, prompt or reply text."""
+    return str(exc) if isinstance(exc, AskError) else type(exc).__name__
 
 
 def generate(conn: sqlite3.Connection, docs, complete, generator_id: str, model: str, revision: str | None = None,
              seed: int = 0, now=time.time, log=None) -> dict:
     """Generate asks for each doc ({source, rel_path, blob_sha, text}) and store them as ``candidate`` rows.
 
-    Each doc gets one retry; a second failure is logged by path and reason and skipped. Existing rows for the
-    same (path, blob, generator) are left untouched, whatever their status.
+    Each doc gets one retry after any completion failure (``COMPLETION_ERRORS``: refused output, timeout,
+    transport error, a reply that is not text); a second failure is logged by path and a sanitized reason and
+    skipped, and the remaining docs are still processed. Existing rows for the same (path, blob, generator)
+    are left untouched, whatever their status.
     """
     if generator_id == SEED_GENERATOR:
         raise ValueError(f"{SEED_GENERATOR} is reserved for the audited seed")
@@ -320,9 +378,9 @@ def generate(conn: sqlite3.Connection, docs, complete, generator_id: str, model:
             try:
                 result = validate_asks(_parse(complete(prompt)), kind, body)
                 break
-            except AskError as exc:
+            except COMPLETION_ERRORS as exc:
                 if attempt == 2:
-                    log({"skipped": f"{source}/{rel}", "blob_sha": blob, "reason": str(exc)})
+                    log({"skipped": f"{source}/{rel}", "blob_sha": blob, "reason": _reason(exc)})
         if result is None:
             stats["skipped"] += 1
             continue

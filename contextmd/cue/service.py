@@ -16,13 +16,24 @@ API (bound to one address, the tailnet's; the caller is a Chromeria serving modu
     GET  /health -> {"ok": true, "adapter": id, "threshold": t, "attention": backend}
 
 Card-bearing requests (``routing.py``, #106): when any entry carries ``"card": {"type", "title", "scope",
-"applies", "matched"}``, pinned entries carry none and every other entry carries one, ``prefilter_top_k`` is 0,
+"applies", "matched"}``, pinned entries carry none and every other entry carries one, and ``prefilter_top_k``
+is the literal integer 0 (absent, ``null`` and ``false`` are refused; ``null`` still means 0 without cards),
 the service renders each V2 card itself and admits cards in received order within one 12,288-token sequence.
 Invalid input is one HTTP 400 ``{"error": code, "entry": id, "index": i, ...}`` before the GPU gate, with code
-``card_invalid``, ``duplicate_id``, ``card_envelope`` or ``fixed_pack_oversize``. The reply adds ``card_v1``,
-``pack_tokens``, ``cards_admitted``, ``cards_capped``, ``instruction_sha`` and ``card_meta`` {id: {card_hash,
-wrapped_tokens}}; cards that were not admitted are absent from ``scored_ids``. Requests without cards are
-answered exactly as before.
+``card_invalid`` or ``duplicate_id`` (wire errors, before any tokenization), ``fixed_pack_oversize`` (checked
+before any card is built) or ``card_envelope``. Wire errors name the offending entry even for the legacy entry
+rules (missing ``id`` or ``doc``, a ``doc`` over 4,000 code points, a non-boolean ``pinned``), with ``entry``
+null when the entry has no text id. The reply adds
+``card_v1``, ``pack_tokens``, ``cards_admitted``, ``cards_capped``, ``instruction_sha`` and ``card_meta``
+{id: {card_hash, wrapped_tokens}}:
+
+- ``card_meta`` covers every card in the request, admitted or not; ``scored_ids`` shows which entries were
+  scored (pinned entries and admitted cards, in received order), and cards that were not admitted are absent
+  from it. ``cards_capped`` counts admitted cards that had to be shortened, never non-admitted ones.
+- A card request with no pinned entries and no admitted card answers 200 with ``sequences: 0``,
+  ``entries_scored: 0`` and ``scored_ids: []`` without running a forward pass.
+
+Requests without cards are answered exactly as before.
 
 Optional pinned entries bypass pruning and leave the full top-K budget for other entries.
 The window is built here (``window.py``), because its format belongs to the adapter. Requests run one at a time on
@@ -197,7 +208,11 @@ def load_config(path: Path) -> dict:
 
 
 def parse_request(raw: bytes) -> dict:
-    """The validated request, or ValueError naming what is wrong."""
+    """The validated request, or ValueError naming what is wrong.
+
+    A card-bearing request is validated whole by ``routing.validate`` in place of the entry checks below, so
+    every entry error names the entry: it raises ``routing.Rejected`` (HTTP 400 with its body) instead.
+    """
     req = json.loads(raw)
     if not isinstance(req, dict):
         raise ValueError("request is not an object")
@@ -213,6 +228,8 @@ def parse_request(raw: bytes) -> dict:
     entries = req.get("entries")
     if not isinstance(entries, list) or not entries or len(entries) > MAX_ENTRIES:
         raise ValueError(f"entries must be a list of 1 to {MAX_ENTRIES}")
+    if routing.carries_card(entries):
+        routing.validate(entries, req.get("prefilter_top_k", routing.OMITTED))
     for e in entries:
         if not (isinstance(e, dict) and isinstance(e.get("id"), str) and isinstance(e.get("doc"), str)
                 and e["doc"] and len(e["doc"]) <= MAX_DOC_CHARS):
@@ -261,9 +278,11 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 prefilter_top_k: int | None = None) -> ThreadingHTTPServer:
     """A server for one variant.
 
-    ``scorer`` is a ``qwen.Scorer``: ``scorer.score(window, docs, pre=None) -> (scores, info)`` runs on the GPU,
-    one call at a time, and its tokenizer methods size cards before the gate. A bare ``score(window, docs)``
-    callable still serves requests without cards; it answers card-bearing requests with 501.
+    ``scorer`` is a ``qwen.Scorer``: ``scorer.score(window, docs, pre=None, doc_tokens=None) -> (scores,
+    info)`` runs on the GPU, one call at a time, and its tokenizer methods size cards before the gate (card
+    requests pass the plan's ``pre`` and ``doc_tokens``, so nothing is encoded in the gate). A bare
+    ``score(window, docs)`` callable still serves requests without cards; it answers card-bearing requests
+    with 501.
     """
     score = scorer.score if callable(getattr(scorer, "score", None)) else scorer
     cards_supported = _card_scorer(scorer)
@@ -310,6 +329,8 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 m = req["moment"]
                 kind = m.get("kind") or "user_message"
                 text = W.window(req["items"], kind, m.get("call"), m.get("output"))
+            except routing.Rejected as exc:  # a card request: the body names the entry
+                return self.reply(400, exc.body)
             except Exception as exc:  # any input the window cannot be built from is the caller's error
                 return self.reply(400, {"error": f"{type(exc).__name__}: {exc}"})
 
@@ -318,8 +339,7 @@ def make_server(host: str, port: int, variant: Variant, scorer,
             if routing.carries_card(entries):
                 if not cards_supported:
                     return self.reply(501, {"error": "card_unsupported"})
-                try:
-                    routing.validate(entries, req["prefilter_top_k"])
+                try:  # parse_request already ran routing.validate: no tokenizer call before it
                     plan = routing.plan(entries, text, scorer)
                 except routing.Rejected as exc:
                     return self.reply(400, exc.body)
@@ -354,7 +374,7 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                     if plan is None:
                         sel_scores, info = score(text, selected_docs)
                     else:
-                        sel_scores, info = score(text, selected_docs, pre=plan.pre)
+                        sel_scores, info = score(text, selected_docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
                 except ValueError as exc:
                     self.reply(400, {"error": str(exc)})
                     return

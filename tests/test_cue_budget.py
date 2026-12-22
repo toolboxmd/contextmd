@@ -63,8 +63,14 @@ def client(value, n):
 
 @contextmanager
 def fake_forward(scorer):
+    """A fake GPU forward; ``scorer.forwards`` records the suffix token lists each pass packed."""
+    scorer.forwards = []
+
+    def packed(pre, docs, sufs=None):
+        scorer.forwards.append(sufs)
+        return _List([0.0] * len(docs))
     with mock.patch.object(qwen, "torch"):
-        scorer.packed = lambda pre, docs: _List([0.0] * len(docs))
+        scorer.packed = packed
         yield
 
 
@@ -102,8 +108,10 @@ class RealTokenizerTest(unittest.TestCase):
         self.assertEqual(len(plan.admitted), 32)
         self.assertLessEqual(plan.pack_tokens, 12288)
         with fake_forward(scorer):
-            _, info = scorer.score(window, plan.docs, pre=plan.pre)
+            _, info = scorer.score(window, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
         self.assertEqual(info["sequences"], 1)
+        self.assertEqual(scorer.forwards, [plan.doc_tokens])
+        self.assertEqual(len(plan.pre[0]) + sum(map(len, plan.doc_tokens)), plan.pack_tokens)
 
 
 @unittest.skipUnless(HARNESS and ENC is not None, "set CONTEXTMD_B3_HARNESS to the B.3 harness directory")
@@ -260,8 +268,10 @@ class GoldenBudgetTest(unittest.TestCase):
                 self.assertEqual(len(plan.pre[0]), GOLDEN["prefix_proxy"] + 6144)
                 self.assertTrue(plan.pre[1])
                 with fake_forward(scorer):
-                    _, info = scorer.score(stress_window, plan.docs, pre=plan.pre)
+                    _, info = scorer.score(stress_window, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
                 self.assertEqual(info["sequences"], 1)
+                self.assertEqual(scorer.forwards, [plan.doc_tokens])
+                self.assertEqual(len(plan.pre[0]) + sum(map(len, plan.doc_tokens)), want)
         bound = GOLDEN["prefix_proxy"] + 6144 + GOLDEN["procedure_wrapped_total"] + 32 * 90
         self.assertEqual(bound, self.golden["budget"]["6144"]["proxy"]["v2_upper"])
         self.assertEqual(GOLDEN["adversarial_proxy"],

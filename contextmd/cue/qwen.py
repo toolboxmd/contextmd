@@ -307,8 +307,10 @@ class Scorer:
             w = w[-MAX_WINDOW_TOKENS:]
         return self.pre + self.head + w, cut
 
-    def packed(self, pre, docs):
-        sufs = [self.doc(d) for d in docs]
+    def packed(self, pre, docs, sufs=None):
+        """Scores of docs packed after pre. ``sufs`` are their encoded suffixes when already built."""
+        if sufs is None:
+            sufs = [self.doc(d) for d in docs]
         P = len(pre)
         flat_ids = list(pre)
         flat_pos = list(range(P))
@@ -344,14 +346,20 @@ class Scorer:
         w = self.causal.lm_head.weight[[self.yes, self.no]]
         return _logit_difference(h[0, last], w)
 
-    def score(self, window: str, docs: list[str], pre=None) -> tuple[list[float], dict]:
-        """One score per doc, plus the input sizes for the log. ``pre`` is ``prefix(window)`` if already built."""
+    def score(self, window: str, docs: list[str], pre=None, doc_tokens=None) -> tuple[list[float], dict]:
+        """One score per doc, plus the input sizes for the log. ``pre`` is ``prefix(window)`` if already built.
+
+        ``doc_tokens`` are the encoded suffixes ``doc(d)`` of ``docs`` when the caller already holds them
+        (``routing.Plan.doc_tokens``): exactly those lists are packed, without reading the doc cache.
+        """
+        if doc_tokens is not None and len(doc_tokens) != len(docs):
+            raise ValueError("doc_tokens must hold one token list per doc")
         with torch.inference_mode():
             pre, cut = self.prefix(window) if pre is None else pre
             room = MAX_TOKENS - len(pre)
             chunks, cur, n = [], [], 0
             for j, d in enumerate(docs):
-                s = len(self.doc(d))
+                s = len(self.doc(d) if doc_tokens is None else doc_tokens[j])
                 if s > room:
                     raise ValueError(f"entry {j} of {s} tokens does not fit after a {len(pre)}-token prefix")
                 if cur and n + s > room:
@@ -363,7 +371,10 @@ class Scorer:
                 chunks.append(cur)
             out: list[float] = [0.0] * len(docs)
             for c in chunks:
-                for j, s in zip(c, self.packed(pre, [docs[j] for j in c]).tolist()):
+                part = [docs[j] for j in c]
+                scores = self.packed(pre, part) if doc_tokens is None else \
+                    self.packed(pre, part, sufs=[doc_tokens[j] for j in c])
+                for j, s in zip(c, scores.tolist()):
                     out[j] = s
             return out, {"window_tokens": len(pre) - len(self.pre) - len(self.head), "window_cut": cut,
                          "sequences": len(chunks)}

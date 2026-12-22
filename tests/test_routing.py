@@ -1,6 +1,7 @@
 """V2 routing cards (#106): wire validation, redaction, slicing, shrink, admission, locking and legacy invariance."""
 
 import importlib.util
+import collections
 import json
 import random
 import re
@@ -39,16 +40,21 @@ class TokScorer(qwen.Scorer):
     def __init__(self, enc=words, instruction="Judge the entry.", max_doc_cache=qwen.MAX_DOC_CACHE):
         self._init_text(enc, instruction, max_doc_cache)
         self.calls = []
+        self.forwards = []  # (docs, sufs) of every fake forward pass
         self.score_gate = None
 
-    def score(self, window, docs, pre=None):
-        self.calls.append((window, list(docs), pre))
+    def fake_packed(self, pre, docs, sufs=None):
+        self.forwards.append((list(docs), sufs))
+        return _Scores([float(len(d)) / 100 for d in docs])
+
+    def score(self, window, docs, pre=None, doc_tokens=None):
+        self.calls.append((window, list(docs), pre, doc_tokens))
         if self.score_gate is not None:
             self.score_gate.wait(5)
         with mock.patch.object(qwen, "torch") as t:
             t.inference_mode.return_value.__enter__.return_value = None
-            self.packed = lambda p, ds: _Scores([float(len(d)) / 100 for d in ds])
-            return qwen.Scorer.score(self, window, docs, pre=pre)
+            self.packed = self.fake_packed
+            return qwen.Scorer.score(self, window, docs, pre=pre, doc_tokens=doc_tokens)
 
 
 class _Scores(list):
@@ -104,6 +110,57 @@ def oracle_redact(s):
         if t == s:
             return s
         s = t
+
+
+def oracle_source_spans(s):
+    """Independent original-offset oracle for the fixpoint: (final text, source intervals, passes).
+
+    Every code point carries its provenance: an offset of ``s``, or the marker that replaced an interval of
+    ``s``. Each pass finds matches with ``oracle_spans`` on the current text, merges overlapping (not touching)
+    intervals, and replaces each merged interval with a marker whose source interval is the union of the
+    provenance it covers. A marker covered only in part is absorbed whole. The returned intervals are those of
+    the markers left at the fixpoint, in order.
+    """
+    cur = [(c, ("src", i)) for i, c in enumerate(s)]
+    marks, passes = [], 0
+
+    def source(tag):
+        return (tag[1], tag[1] + 1) if tag[0] == "src" else marks[tag[1]]
+    while True:
+        text = "".join(c for c, _ in cur)
+        merged = []
+        for a, b in sorted(oracle_spans(text)):
+            if merged and a < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        if not merged:
+            break
+        passes += 1
+        out, last = [], 0
+        for a, b in merged:
+            out += cur[last:a]
+            covered = [source(t) for _, t in cur[a:b]]
+            marks.append((min(lo for lo, _ in covered), max(hi for _, hi in covered)))
+            out += [(c, ("mark", len(marks) - 1)) for c in "[redacted]"]
+            last = b
+        out += cur[last:]
+        cur = out
+    spans, prev = [], None
+    for _, tag in cur:
+        if tag[0] == "mark" and tag != prev:
+            spans.append(marks[tag[1]])
+        prev = tag
+    return "".join(c for c, _ in cur), spans, passes
+
+
+def splice(s, spans):
+    """``s`` with each disjoint source interval replaced by one marker."""
+    out, last = "", 0
+    for a, b in spans:
+        out += s[last:a] + "[redacted]"
+        last = b
+    return out + s[last:]
 
 
 SECRETS = {
@@ -207,6 +264,102 @@ class RedactTest(unittest.TestCase):
                                          for _ in range(rng.randint(1, 6))))
             got = routing.redact(s)
             self.assertEqual(got, routing.flatten(got))
+
+
+class SourceSpanTest(unittest.TestCase):
+    """Each final marker maps back to the exact interval of the original text it replaced."""
+
+    def check(self, raw, want_spans, want_passes=None):
+        text, spans, passes = oracle_source_spans(raw)
+        self.assertEqual(spans, want_spans, raw)
+        self.assertEqual(text, routing.redact(raw), raw)
+        self.assertEqual(splice(raw, spans), text, raw)
+        self.assertIsNone(routing.SECRET.search(text))
+        if want_passes is not None:
+            self.assertEqual(passes, want_passes, raw)
+        return text
+
+    def test_nested_url(self):
+        raw = "see ://ab:://cd:password=abc/defghijklmn@@ ok"
+        self.assertEqual(self.check(raw, [(4, 42)]), "see [redacted] ok")
+        self.assertEqual(raw[4:42], "://ab:://cd:password=abc/defghijklmn@@")
+
+    def test_overlapping_jwt_and_assignment(self):
+        raw = "x password=eyJabcdefghij.abcdefghij.abcdefghij y"
+        self.assertEqual(self.check(raw, [(2, len(raw) - 2)], 1), "x [redacted] y")
+        raw = "Bearer eyJabcdefghij.abcdefghij.abcdefghij!"  # bearer value stops at the first dot, inside the JWT
+        self.assertEqual(routing.secret_spans(raw), [(7, 42), (0, 20)])
+        self.assertEqual(self.check(raw, [(0, 42)], 1), "[redacted]!")
+
+    def test_akia_then_sk_needs_a_second_pass(self):
+        raw = "AKIA" + "A" * 16 + "sk-" + "x" * 20
+        self.assertEqual(self.check(raw, [(0, 20), (20, 43)], 2), "[redacted][redacted]")
+        self.assertEqual(routing.secret_spans(raw), [(0, 20)])  # no \b before sk- until AKIA is masked
+
+    def test_two_touching_secrets_stay_two_markers(self):
+        raw = "AKIA" + "BCDEFGH123456789" + "AKIA" + "ZYXWVUT987654321"
+        self.assertEqual(routing.secret_spans(raw), [(0, 20), (20, 40)])
+        self.assertEqual(self.check(raw, [(0, 20), (20, 40)], 1), "[redacted][redacted]")
+        self.assertEqual(routing.redact(raw), "[redacted][redacted]")
+
+    def test_merge_rule_is_overlap_not_touch(self):
+        # a < merged[-1][1]: touching intervals stay apart, overlapping ones merge.
+        for spans, want in (([(0, 3), (3, 6)], "[redacted][redacted]"), ([(0, 4), (3, 6)], "[redacted]"),
+                            ([(0, 6), (1, 2)], "[redacted]"), ([(0, 2), (4, 6)], "[redacted]cd[redacted]")):
+            with self.subTest(spans=spans), mock.patch.object(routing, "secret_spans", return_value=spans):
+                self.assertEqual(routing._mask_once("abcdef"), want)
+
+    def test_front_matter_boundary(self):
+        head = "---\nname: Deploy\napplies: use token=" + "F" * 16 + "\n---\n"
+        body = "Bearer " + "B" * 20 + " then run"
+        raw = head + body
+        a = raw.index("token=")
+        b = raw.index("\n---\n")
+        c = len(head)
+        self.assertEqual(self.check(raw, [(a, b), (c, c + 27)]),
+                         head[:a] + "[redacted]\n---\n[redacted] then run")
+        m = re.match(r"^---\n(.*?)\n---\n", self.check(raw, [(a, b), (c, c + 27)]), re.S)
+        self.assertIsNotNone(m)  # redaction never glues across the front-matter terminator
+
+    def test_secret_straddling_the_450_lead_cut(self):
+        body = "w" * 430 + " ghp_" + "G" * 30 + " tail"
+        spans = [(431, 465)]
+        self.check(body, spans)
+        a, b = spans[0]
+        self.assertTrue(a < 450 < b)
+        self.assertNotIn("GGG", routing.redact(body)[:450])
+        self.assertIn("G" * 15, routing.redact(body[:450]))  # cutting first would leak a fragment
+        f = routing.fields(card(applies=body[-200:], matched=body[-100:]))
+        self.assertNotIn("GGG", f["APPLIES"] + f["MATCHED"])
+
+    def test_secret_straddling_the_320_matched_window(self):
+        body = "m" * 300 + " sk-" + "Q" * 30 + " end"
+        spans = [(301, 334)]
+        self.check(body, spans)
+        self.assertTrue(spans[0][0] < 320 < spans[0][1])
+        self.assertNotIn("QQQ", routing.redact(body)[:320])
+        self.assertIn("Q" * 16, routing.redact(body[:320]))
+
+    def test_secret_straddling_the_card_slices(self):
+        for label, key, n in routing.TEXT_FIELDS:
+            with self.subTest(field=label):
+                value = "v" * (n - 10) + " password=" + "p" * 24
+                start = n - 10 + 1
+                self.check(value, [(start, len(value))])
+                self.assertTrue(start < n < len(value))
+                got = routing.fields(card(**{key: value}))[label]
+                self.assertEqual(got, ("v" * (n - 10) + " [redacted]")[:n])
+
+    def test_matches_redact_on_fuzz(self):
+        rng = random.Random(1061)
+        atoms = ["password", "token", "Bearer", "=", ":", " ", "'", "://", "@", "/", "ab", "sk-", "AKIA",
+                 "eyJ", ".", "ghp_", "x" * 12, "A" * 16, "abcdefghij", "-----BEGIN ", "PRIVATE KEY-----", "\n---\n"]
+        for _ in range(1500):
+            raw = "".join(rng.choice(atoms) for _ in range(rng.randint(0, 12)))
+            text, spans, _ = oracle_source_spans(raw)
+            self.assertEqual(text, routing.redact(raw), raw)
+            self.assertEqual(splice(raw, spans), text, raw)
+            self.assertTrue(all(a < b <= c < d for (a, b), (c, d) in zip(spans, spans[1:])), raw)
 
 
 # ---- slicing and the slice + 1 client contract ----------------------------------------------------------
@@ -399,18 +552,57 @@ class ValidationTest(ServerMixin, unittest.TestCase):
         self.assertTrue(out["card_v1"])
         self.assertEqual(out["scored_ids"], [e["id"] for e in PINNED] + ["runbook/k1.md", "runbook/k2.md"])
 
-    def test_request_level_rules(self):
-        k = [knowledge(1)]
-        for top_k in (16, 1):
-            self.rejected(k, prefilter_top_k=top_k)
+    BAD_TOP_K = (None, False, True, 1, 16, -1, 0.0, "0", [0])
+
+    def test_prefilter_top_k_is_the_literal_integer_0(self):
+        k = PINNED + [knowledge(1)]
+        for top_k in self.BAD_TOP_K:
+            with self.subTest(top_k=top_k):
+                out = self.rejected(k, prefilter_top_k=top_k)
+                self.assertIn("prefilter_top_k", out["reason"])
+                self.assertEqual((out["entry"], out["index"]), (None, None))
         body = request(k)
         del body["prefilter_top_k"]
+        before = (len(self.acquired), self.enc.calls)
         status, out = self.post(self.url, body)
         self.assertEqual((status, out["error"]), (400, "card_invalid"))
-        many = [knowledge(i) for i in range(routing.MAX_CARDS + 1)]
-        self.rejected(many, entry=many[routing.MAX_CARDS]["id"])
-        status, out = self.post(self.url, request(many[:routing.MAX_CARDS]))
+        self.assertIn("prefilter_top_k", out["reason"])
+        self.assertEqual((len(self.acquired), self.enc.calls), before)
+        status, out = self.post(self.url, request(k, prefilter_top_k=0))
         self.assertEqual(status, 200, out)
+
+    def test_validate_refuses_null_omitted_and_bool_directly(self):
+        k = PINNED + [knowledge(1)]
+        for top_k in self.BAD_TOP_K:
+            with self.subTest(top_k=top_k), self.assertRaises(routing.Rejected) as ctx:
+                routing.validate(k, top_k)
+            self.assertEqual(ctx.exception.body["error"], "card_invalid")
+        with self.assertRaises(routing.Rejected):
+            routing.validate(k)  # omitted
+        self.assertIsNone(routing.validate(k, 0))
+
+    def test_legacy_null_still_means_0(self):
+        legacy = {"items": [["user", "x"]], "entries": [{"id": f"e{i}", "doc": f"E{i}: z"} for i in range(30)],
+                  "prefilter_top_k": None}
+        status, out = self.post(self.url, legacy)
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["entries_scored"], 30)
+        self.assertNotIn("card_v1", out)
+
+    def test_64_cards_pass_and_65_are_refused(self):
+        sixty_four = [knowledge(i) for i in range(64)]
+        status, out = self.post(self.url, request(sixty_four))
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["cards_admitted"], 64)
+        routing.validate(sixty_four, 0)
+        sixty_five = [knowledge(i) for i in range(65)]
+        out = self.rejected(sixty_five, entry="runbook/k64.md")
+        self.assertEqual(out["index"], 64)
+        with self.assertRaises(routing.Rejected) as ctx:
+            routing.validate(sixty_five, 0)
+        self.assertEqual((ctx.exception.body["entry"], ctx.exception.body["index"]), ("runbook/k64.md", 64))
+        out = self.rejected(PINNED + sixty_five, entry="runbook/k64.md")  # pins do not count
+        self.assertEqual(out["index"], 67)
 
     def test_entry_shape_rules(self):
         self.rejected([{**PINNED[0], "card": card()}], entry=PINNED[0]["id"])
@@ -440,8 +632,33 @@ class ValidationTest(ServerMixin, unittest.TestCase):
         at = card(title="t" * 2000, scope="s" * 1000, applies="a" * 999, matched="m")
         status, _ = self.post(self.url, request([{"id": "k", "doc": "d", "card": at}]))
         self.assertEqual(status, 200)
-        status, out = self.post(self.url, request([{"id": "k", "doc": "d" * 4001, "card": card()}]))
-        self.assertEqual(status, 400)  # the legacy doc ceiling still applies first
+        status, out = self.post(self.url, request([{"id": "k", "doc": "d" * 4000, "card": card()}]))
+        self.assertEqual(status, 200, out)
+
+    def test_legacy_entry_rules_name_the_entry(self):
+        k1, k2 = knowledge(1), knowledge(2)
+        cases = {
+            "oversized knowledge doc": (PINNED + [k1, dict(k2, doc="d" * 4001)], "runbook/k2.md", 4, "doc"),
+            "oversized pinned doc": ([PINNED[0], dict(PINNED[1], doc="p" * 4001), PINNED[2], k1],
+                                     PINNED[1]["id"], 1, "doc"),
+            "malformed pinned": (PINNED + [k1, dict(k2, pinned="yes")], "runbook/k2.md", 4, "pinned"),
+            "null pinned": ([dict(PINNED[0], pinned=None)] + [k1], PINNED[0]["id"], 0, "pinned"),
+            "integer pinned": (PINNED + [dict(k1, pinned=1)], "runbook/k1.md", 3, "pinned"),
+            "missing doc": ([k1, {"id": "runbook/nodoc.md", "card": card()}], "runbook/nodoc.md", 1, "doc"),
+            "empty doc": ([k1, dict(k2, doc="")], "runbook/k2.md", 1, "doc"),
+            "non-text doc": ([k1, dict(k2, doc=5)], "runbook/k2.md", 1, "doc"),
+            "missing id": ([k1, {"doc": "D: x", "card": card()}], None, 1, "id"),
+            "non-text id": ([k1, {"id": 7, "doc": "D: x", "card": card()}], None, 1, "id"),
+            "non-text pinned id": (PINNED[:1] + [{"id": None, "doc": "P: x", "pinned": True}, k1], None, 1, "id"),
+            "non-object entry": ([k1, "runbook/k2.md"], None, 1, None),
+        }
+        for name, (entries, entry, index, field) in cases.items():
+            with self.subTest(case=name):
+                out = self.rejected(entries)
+                self.assertEqual((out["entry"], out["index"], out.get("field")), (entry, index, field), out)
+                with self.assertRaises(routing.Rejected) as ctx:
+                    routing.validate(entries, 0)
+                self.assertEqual(ctx.exception.body, out)
 
     def test_code_points_in_every_card_field_and_every_doc(self):
         bad = ["\x00", "\x08", "\x0b", "\x0c", "\x1c", "\x1f", "\x7f", "\x85", "\x9f", "\ud800", "\udfff",
@@ -505,10 +722,17 @@ class ValidationTest(ServerMixin, unittest.TestCase):
     def test_fixed_pack_oversize_before_the_gate(self):
         # 7 pinned docs of about 2,000 word tokens each overflow 12,288 even with zero knowledge cards.
         big = [{"id": f"agentsmd-big{i}", "doc": "x " * 1999, "pinned": True} for i in range(7)]
-        out = self.rejected(big + [knowledge(1)], code="fixed_pack_oversize", tokenized=True)
+        counted = []
+        real_count = self.scorer.count
+        self.scorer.count = lambda t: counted.append(t) or real_count(t)
+        out = self.rejected(big + [knowledge(1), knowledge(2, applies="long " * 300)], code="fixed_pack_oversize",
+                            tokenized=True)
         self.assertGreater(out["prefix_tokens"] + out["pinned_tokens"], 12288)
         self.assertEqual(out["prefix_tokens"], len(self.scorer.prefix(
             service.W.window([("user", "Open the PR and deploy")]))[0]))
+        # Checked before any knowledge card was built, shrunk or cached.
+        self.assertEqual(counted, [])
+        self.assertEqual(set(self.scorer._docs._items), {e["doc"] for e in big})
 
     def test_callable_scorer_refuses_cards_and_serves_legacy(self):
         calls = []
@@ -536,9 +760,12 @@ class AdmissionTest(ServerMixin, unittest.TestCase):
         entries = PINNED + [knowledge(1, applies="long " * 200), knowledge(2)]
         status, out = self.post(url, request(entries))
         self.assertEqual(status, 200, out)
-        [(window, docs, pre)] = scorer.calls
+        [(window, docs, pre, doc_tokens)] = scorer.calls
         self.assertEqual(prefix_calls, [window])
         self.assertIsNotNone(pre)
+        # The in-gate packer reads the planned token lists, not the doc cache.
+        self.assertEqual(doc_tokens, [words(routing.DOCUMENT + d) + scorer.suf for d in docs])
+        self.assertEqual(scorer.forwards, [(docs, doc_tokens)])
         self.assertEqual(out["window_tokens"], len(pre[0]) - len(scorer.pre) - len(scorer.head))
         self.assertEqual(out["sequences"], 1)
         self.assertEqual((out["cards_admitted"], out["cards_capped"]), (2, 1))
@@ -579,7 +806,7 @@ class AdmissionTest(ServerMixin, unittest.TestCase):
         for trial in range(60):
             instruction = "judge " * rng.randint(1, 3000)
             scorer = TokScorer(instruction=instruction)
-            pinned = [{"id": f"agentsmd-{i}", "doc": "step " * rng.randint(1, 1999), "pinned": True}
+            pinned = [{"id": f"agentsmd-{i}", "doc": "step " * rng.randint(1, 800), "pinned": True}
                       for i in range(rng.randint(0, 13))]
             cards = [knowledge(i, applies="w " * rng.randint(0, 1000), matched="m " * rng.randint(0, 900))
                      for i in range(rng.randint(1, 64))]
@@ -600,8 +827,9 @@ class AdmissionTest(ServerMixin, unittest.TestCase):
             if n < len(cards):
                 self.assertGreater(plan.pack_tokens + plan.cards[n].wrapped_tokens, 12288)
             self.assertTrue(all(c.wrapped_tokens <= 90 for c in plan.cards))
-            _, info = scorer.score(window, plan.docs, pre=plan.pre)
-            self.assertEqual(info["sequences"], 1)
+            self.assertEqual([len(t) for t in plan.doc_tokens], sizes)
+            _, info = scorer.score(window, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
+            self.assertEqual(info["sequences"], 1 if plan.docs else 0)
 
     def test_45_entry_worst_case_is_one_sequence(self):
         scorer = TokScorer()
@@ -614,8 +842,155 @@ class AdmissionTest(ServerMixin, unittest.TestCase):
         self.assertEqual(len(plan.docs), 45)
         self.assertEqual(len(plan.admitted), 32)
         self.assertTrue(all(c.wrapped_tokens <= 90 and c.capped for c in plan.cards))
-        _, info = scorer.score(window, plan.docs, pre=plan.pre)
+        _, info = scorer.score(window, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
         self.assertEqual(info["sequences"], 1)
+
+
+class StubScorer:
+    """Exact sizes for admission arithmetic: ``#n#`` in a pinned doc or a card TITLE is n tokens.
+
+    ``count`` of a wrapped card is 91 (over the cap) while its APPLIES line is over 10 code points, else 1.
+    """
+    suf = []
+
+    def __init__(self, prefix_len):
+        self.prefix_len = prefix_len
+        self.encoded = []
+
+    def prefix(self, window):
+        return [0] * self.prefix_len, False
+
+    def doc(self, text):
+        self.encoded.append(text)
+        return [7] * int(re.search(r"#(\d+)#", text)[1])
+
+    def count(self, text):
+        if text.startswith(routing.DOCUMENT):
+            return 91 if len(re.search(r"APPLIES: (.*)\n", text)[1]) > 10 else 1
+        return len(text)
+
+
+def sized(i, n, capped=False):
+    return {"id": f"runbook/s{i}.md", "doc": "S: x",
+            "card": card(title=f"#{n}#", scope="s", applies="x" * 30 if capped else "short", matched="m")}
+
+
+def pin(i, n):
+    return {"id": f"agentsmd-s{i}", "doc": f"#{n}#", "pinned": True}
+
+
+class AdmissionArithmeticTest(unittest.TestCase):
+    """Mutation guards: each would survive a plausible one-token or one-word change to plan()."""
+
+    def plan(self, prefix_len, entries):
+        routing.validate(entries, 0)
+        return routing.plan(entries, "w", StubScorer(prefix_len))
+
+    def test_no_skip_ahead(self):
+        p = self.plan(12232, [sized(1, 84), sized(2, 55)])
+        self.assertEqual(p.fixed, 12232)
+        self.assertEqual([c.wrapped_tokens for c in p.cards], [84, 55])
+        self.assertEqual(p.admitted, [])  # 12,232 + 55 fits, but card 2 never skips past card 1
+        self.assertEqual((p.selected, p.docs, p.doc_tokens, p.pack_tokens), ([], [], [], 12232))
+        self.assertEqual(p.reply_fields(None)["cards_admitted"], 0)
+
+    def test_fixed_boundary_is_inclusive(self):
+        for prefix_len, pins in ((12288, []), (12000, [pin(0, 288)]), (11000, [pin(0, 1000), pin(1, 288)])):
+            with self.subTest(prefix=prefix_len):
+                p = self.plan(prefix_len, pins + [sized(1, 1)])
+                self.assertEqual((p.fixed, p.pack_tokens, len(p.admitted)), (12288, 12288, 0))
+                self.assertEqual(p.selected, list(range(len(pins))))
+        for prefix_len, pins in ((12289, []), (12000, [pin(0, 289)])):
+            with self.subTest(prefix=prefix_len):
+                scorer = StubScorer(prefix_len)
+                with self.assertRaises(routing.Rejected) as ctx:
+                    routing.plan(pins + [sized(1, 1)], "w", scorer)
+                body = ctx.exception.body
+                self.assertEqual(body["error"], "fixed_pack_oversize")
+                self.assertEqual(body["prefix_tokens"] + body["pinned_tokens"], 12289)
+                self.assertFalse([t for t in scorer.encoded if t.startswith("<card>")], "a card was built")
+
+    def test_card_boundary_is_inclusive(self):
+        p = self.plan(12200, [sized(1, 88)])
+        self.assertEqual((len(p.admitted), p.pack_tokens), (1, 12288))
+        p = self.plan(12200, [sized(1, 89)])
+        self.assertEqual((len(p.admitted), p.pack_tokens), (0, 12200))
+        p = self.plan(12100, [pin(0, 100), sized(1, 40), sized(2, 48), sized(3, 1)])
+        self.assertEqual(([c.wrapped_tokens for c in p.admitted], p.pack_tokens), ([40, 48], 12288))
+
+    def test_cards_capped_counts_admitted_cards_only(self):
+        p = self.plan(12288 - 90, [sized(1, 50, capped=True), sized(2, 40), sized(3, 30, capped=True)])
+        self.assertEqual([c.capped for c in p.cards], [True, False, True])
+        self.assertEqual([c.wrapped_tokens for c in p.admitted], [50, 40])
+        reply = p.reply_fields(None)
+        self.assertEqual((reply["cards_admitted"], reply["cards_capped"]), (2, 1))
+        self.assertEqual(set(reply["card_meta"]), {"runbook/s1.md", "runbook/s2.md", "runbook/s3.md"})
+
+    def test_doc_tokens_are_the_planned_lists(self):
+        scorer = StubScorer(100)
+        entries = [pin(0, 5), sized(1, 3), pin(1, 4)]
+        p = routing.plan(entries, "w", scorer)
+        self.assertEqual(p.selected, [0, 1, 2])
+        self.assertEqual([len(t) for t in p.doc_tokens], [5, 3, 4])
+        self.assertIs(p.doc_tokens[1], p.admitted[0].tokens)
+        self.assertEqual(p.docs[0], "#5#")
+
+
+class CachePressureTest(unittest.TestCase):
+    def test_eviction_between_plan_and_score_never_reencodes(self):
+        scorer = TokScorer()
+        self.assertEqual((qwen.MAX_DOC_CACHE, scorer._docs.max_size), (2048, 2048))
+        inserts = collections.Counter()
+        real = scorer._docs.get_or_encode
+
+        def get_or_encode(text, encode):
+            def tracked(t):
+                inserts[t] += 1
+                return encode(t)
+            return real(text, tracked)
+        scorer._docs.get_or_encode = get_or_encode
+        window = "Open the PR and deploy"
+        first = routing.plan([knowledge(1)], window, scorer)
+        card1 = first.cards[0].text
+        self.assertEqual(inserts[card1], 1)
+        for r in range(32):
+            routing.plan([knowledge(1000 + 64 * r + j) for j in range(64)], window, scorer)
+        self.assertNotIn(card1, scorer._docs, "2,048 later cards should have evicted card 1")
+        self.assertEqual(len(scorer._docs), 2048)
+        real_doc = scorer.doc
+        scorer.doc = mock.Mock(side_effect=AssertionError("scorer.doc called in the gate"))
+        _, info = scorer.score(window, first.docs, pre=first.pre, doc_tokens=first.doc_tokens)
+        self.assertEqual(info["sequences"], 1)
+        self.assertEqual(inserts[card1], 1)
+        self.assertNotIn(card1, scorer._docs)
+        self.assertEqual(scorer.forwards[-1], ([card1], first.doc_tokens))
+        self.assertIs(scorer.forwards[-1][1][0], first.cards[0].tokens)
+        # Control: the legacy path (no doc_tokens) would encode and insert card 1 again.
+        scorer.doc = real_doc
+        scorer.score(window, first.docs, pre=first.pre)
+        self.assertEqual(inserts[card1], 2)
+
+
+class ZeroAdmittedTest(ServerMixin, unittest.TestCase):
+    def test_card_only_request_with_nothing_admitted(self):
+        window = service.W.window([("user", "Open the PR and deploy")])
+        for k in range(6000, 6200):
+            scorer = TokScorer(instruction="judge " * k)
+            room = 12288 - len(scorer.prefix(window)[0])
+            if 0 <= room < 20:
+                break
+        else:
+            self.fail("no instruction length leaves under 20 tokens")
+        url = self.start(scorer, service.Variant("v1", {"threshold": 0.5}))
+        entries = [knowledge(1), knowledge(2)]
+        status, out = self.post(url, request(entries))
+        self.assertEqual(status, 200, out)
+        self.assertEqual((out["sequences"], out["entries_scored"], out["scored_ids"]), (0, 0, []))
+        self.assertEqual((out["cards_admitted"], out["cards_capped"]), (0, 0))
+        self.assertEqual(set(out["card_meta"]), {e["id"] for e in entries})
+        self.assertEqual(out["pack_tokens"], 12288 - room)
+        self.assertTrue(all(v < out["threshold"] for v in out["scores"].values()))
+        self.assertEqual(scorer.forwards, [])  # no forward pass
 
 
 # ---- tokenizer locking ----------------------------------------------------------------------------------
@@ -647,6 +1022,24 @@ class ProbeLock:
 
     def held(self):
         return getattr(self._local, "depth", 0) == 1
+
+
+def guarded(test, fn, timeout=10.0):
+    """Run fn in a daemon thread: a deadlock (a nested _tok_lock acquisition) fails fast instead of hanging."""
+    box = {}
+
+    def target():
+        try:
+            fn()
+        except BaseException as exc:  # handed to the test thread below
+            box["exc"] = exc
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        test.fail(f"no return within {timeout} s: a nested _tok_lock acquisition deadlocks")
+    if "exc" in box:
+        raise box["exc"]
 
 
 class LockTest(unittest.TestCase):
@@ -690,15 +1083,30 @@ class LockTest(unittest.TestCase):
         return scorer, lock, state
 
     def test_count_never_touches_the_doc_cache(self):
+        def body():
+            scorer = TokScorer()
+            scorer.doc("cached")
+            with mock.patch.object(scorer._docs, "get_or_encode", side_effect=AssertionError("cache")):
+                self.assertEqual(scorer.count("a b"), 3)
+            self.assertEqual(len(scorer._docs), 1)
+            built = routing.build_card(0, knowledge(1, applies="x " * 300), scorer)
+            self.assertTrue(built.capped)
+            self.assertEqual(len(scorer._docs), 2)  # only the final card joined the cache
+            self.assertIn(built.text, scorer._docs)
+            self.assertEqual(built.tokens, scorer._docs._items[built.text])
+        guarded(self, body)
+
+    def test_the_guard_fails_fast_on_a_nested_acquisition(self):
         scorer = TokScorer()
-        scorer.doc("cached")
-        with mock.patch.object(scorer._docs, "get_or_encode", side_effect=AssertionError("cache")):
-            self.assertEqual(scorer.count("a b"), 3)
-        self.assertEqual(len(scorer._docs), 1)
-        built = routing.build_card(0, knowledge(1, applies="x " * 300), scorer)
-        self.assertTrue(built.capped)
-        self.assertEqual(len(scorer._docs), 2)  # only the final card joined the cache
-        self.assertIn(built.text, scorer._docs)
+
+        def nested_count(text):  # the regression: count takes the lock, then calls doc, which takes it again
+            with scorer._tok_lock:
+                return len(scorer.doc(text))
+        scorer.count = nested_count
+        started = time.monotonic()
+        with self.assertRaises(self.failureException):
+            guarded(self, lambda: routing.build_card(0, knowledge(1), scorer), timeout=0.5)
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_lock_methods_never_nest(self):
         for name in ("count", "prefix", "doc"):
@@ -721,25 +1129,36 @@ class LockTest(unittest.TestCase):
             requests.append(pinned + cards)
         finals, errors = set(), []
 
+        packed = []
+
+        def fake_packed(pre, docs, sufs=None):
+            packed.append((list(docs), sufs))
+            return _Scores([0.0] * len(docs))
+        scorer.packed = fake_packed
+
         def preflight(entries, w):
             try:
                 plan = routing.plan(entries, w, scorer)
                 for c in plan.cards:
                     finals.add(c.text)
-                # In-gate packing against concurrent pre-gate work (cache hits for the final cards).
-                for d in plan.docs:
-                    scorer.doc(d)
+                # In-gate packing against concurrent pre-gate work: the planned token lists, no encode.
+                _, info = qwen.Scorer.score(scorer, w, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
+                if info["sequences"] != 1:
+                    errors.append("sequences")
                 scorer.prefix(w)
             except Exception as exc:
                 errors.append(repr(exc))
 
         threads = [threading.Thread(target=preflight, args=(e, f"window {i} " * (50 + i)))
                    for i, e in enumerate(requests * 3)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(30)
-            self.assertFalse(t.is_alive(), "deadlock")
+        with mock.patch.object(qwen, "torch"):  # patched once, outside the threads
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+                self.assertFalse(t.is_alive(), "deadlock")
+        self.assertEqual(len(packed), len(threads))
+        self.assertTrue(all(sufs is not None for _, sufs in packed))
         self.assertEqual(errors, [])
         self.assertEqual(state["errors"], [])
         self.assertEqual(lock.errors, [])

@@ -1,14 +1,22 @@
 """The asks sidecar (#106): schema, audited seed import, candidate-only generator, leakage validator, export."""
 
 import hashlib
+import http.client
 import json
 import os
+import re
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -283,10 +291,225 @@ class GenerateTest(Sidecar):
         self.assertEqual(out["skipped"], 2)
 
     def test_endpoint_must_be_loopback(self):
-        for url in ("http://bestia:8000", "https://example.com", "http://10.0.0.2:1234"):
-            with self.assertRaises(ValueError):
+        for url in ("http://bestia:8000", "https://example.com", "http://10.0.0.2:1234", "ftp://127.0.0.1:21",
+                    "file://localhost/etc/hosts", "127.0.0.1:8000", "//127.0.0.1:8000", "http://localhost.bestia:80",
+                    "http://127.0.0.1@bestia:8000", "http://u:p@127.0.0.1:8000", "http://127.0.0.1:8000/v1?x=1",
+                    "http://127.0.0.1:8000/v1#f", "ws://127.0.0.1:8000"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
                 asks.openai_chat(url, "m", 0)
         asks.openai_chat("http://127.0.0.1:8000", "m", 0)  # builds a client; nothing is sent
+
+    def test_v1_suffix_is_never_doubled(self):
+        cases = {"http://127.0.0.1:8000": "http://127.0.0.1:8000/v1/chat/completions",
+                 "http://127.0.0.1:8000/": "http://127.0.0.1:8000/v1/chat/completions",
+                 "http://127.0.0.1:8000/v1": "http://127.0.0.1:8000/v1/chat/completions",
+                 "http://127.0.0.1:8000/v1/": "http://127.0.0.1:8000/v1/chat/completions",
+                 "https://localhost:8443/v1": "https://localhost:8443/v1/chat/completions",
+                 "http://[::1]:8000/v1": "http://[::1]:8000/v1/chat/completions",
+                 "http://localhost:8000/api": "http://localhost:8000/api/v1/chat/completions"}
+        for endpoint, want in cases.items():
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(asks.chat_url(endpoint), want)
+                self.assertNotIn("/v1/v1", asks.chat_url(endpoint))
+
+    def test_render_prompt_is_one_pass(self):
+        text = ("---\nname: Use {body} and {n} and {headings}\n---\n# Step {title} {body}\n\n"
+                "BODYMARK {rel_path} {source}\n")
+        prompt = asks.render_prompt("runbook", "rocky/X.md", text)
+        self.assertEqual(prompt.count("BODYMARK"), 1)
+        self.assertIn("Title: Use {body} and {n} and {headings}\n", prompt)
+        self.assertIn("Headings:\n- Step {title} {body}\n", prompt)
+        self.assertIn("# Step {title} {body}\n\nBODYMARK {rel_path} {source}\n", prompt)
+        self.assertIn("exactly 4 asks in Polish", prompt)
+        # Independent two-phase oracle: placeholders become NUL sentinels first, so no value is rescanned.
+        values = {"{n}": "4", "{title}": "Use {body} and {n} and {headings}", "{headings}": "- Step {title} {body}",
+                  "{body}": text[text.index("# Step"):]}
+        want = asks.prompt_template()
+        for i, key in enumerate(values):
+            want = want.replace(key, f"\0{i}\0")
+        for i, value in enumerate(values.values()):
+            want = want.replace(f"\0{i}\0", value)
+        self.assertEqual(prompt, want)
+
+    def test_strict_json_only(self):
+        valid = json.dumps({"asks_pl": PL, "asks_en": EN})
+        self.assertEqual(asks._parse(valid), {"asks_pl": PL, "asks_en": EN})
+        self.assertEqual(asks._parse("\n " + valid + " \n"), {"asks_pl": PL, "asks_en": EN})  # JSON whitespace
+        for bad in ("```json\n" + valid + "\n```", "```\n" + valid + "\n```", "```json " + valid + "```",
+                    "Here you go: " + valid, valid + " done", '{"asks_pl": NaN, "asks_en": []}',
+                    '{"asks_pl": [], "asks_pl": [], "asks_en": []}', "", None, ["x"]):
+            with self.subTest(bad=str(bad)[:30]), self.assertRaises(asks.AskError):
+                asks._parse(bad)
+        fenced = "```json\n" + self.reply(5) + "\n```"
+        logs = []
+        out = asks.generate(self.conn, self.DOCS[1:], lambda p: fenced, "gemma-v1", "m", log=logs.append)
+        self.assertEqual(out, {"written": 0, "existing": 0, "skipped": 1})
+        self.assertEqual(logs[0]["reason"], "output is not strict JSON")
+
+    def test_every_completion_failure_retries_once_then_skips_and_continues(self):
+        failures = {"TimeoutError": TimeoutError("timed out reading Restart the oMLX server"),
+                    "None": None, "[]": [], "dict": {"asks_pl": PL}, "OSError": OSError("refused"),
+                    "URLError": urllib.error.URLError("down"), "RemoteDisconnected":
+                    http.client.RemoteDisconnected("gone"), "IncompleteRead": http.client.IncompleteRead(b"Body"),
+                    "KeyError": KeyError("choices"), "IndexError": IndexError("list index"),
+                    "ValueError": ValueError("Body text."), "TypeError": TypeError("x"),
+                    "AttributeError": AttributeError("x"), "RecursionError": RecursionError("deep")}
+        for n, (name, failure) in enumerate(failures.items()):
+            with self.subTest(failure=name):
+                calls = {"runbook": 0, "library": 0}
+
+                def complete(prompt):
+                    kind = "runbook" if "Title: oMLX" in prompt else "library"
+                    calls[kind] += 1
+                    if kind == "library":
+                        return self.reply(5)
+                    if isinstance(failure, BaseException):
+                        raise failure
+                    return failure
+                logs = []
+                out = asks.generate(self.conn, self.DOCS, complete, f"g{n}", "m", log=logs.append)
+                self.assertEqual(out, {"written": 1, "existing": 0, "skipped": 1})
+                self.assertEqual(calls, {"runbook": 2, "library": 1})
+                self.assertEqual(len(logs), 1)
+                self.assertEqual(set(logs[0]), {"skipped", "blob_sha", "reason"})
+                self.assertEqual(logs[0]["skipped"], "runbook/rocky/OMLX.md")
+                for text in ("Restart", "launchctl", "Body", "refused", "choices", "timed out"):
+                    self.assertNotIn(text, logs[0]["reason"])
+                self.assertEqual(self.conn.execute("SELECT rel_path, status FROM asks WHERE generator_id = ?",
+                                                   (f"g{n}",)).fetchall(), [("deploys.md", "candidate")])
+
+    def test_a_failure_then_a_good_reply_writes_the_doc(self):
+        replies = iter([TimeoutError(), self.reply(4), self.reply(5)])
+
+        def complete(prompt):
+            r = next(replies)
+            if isinstance(r, BaseException):
+                raise r
+            return r
+        out = asks.generate(self.conn, self.DOCS, complete, "gemma-v1", "m", log=self.fail)
+        self.assertEqual(out, {"written": 2, "existing": 0, "skipped": 0})
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    """A loopback stand-in for an OpenAI-compatible server or a proxy: records each request, replies from a script."""
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.seen.append((self.command, self.path, body))
+        code, headers, payload = self.server.script(self)
+        self.send_response(code)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST
+
+    def log_message(self, *args):
+        pass
+
+
+def completion(content):
+    return 200, {"Content-Type": "application/json"}, json.dumps(
+        {"choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
+
+
+class TransportTest(unittest.TestCase):
+    PROXY_VARS = ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+
+    def serve(self, script):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+        server.seen, server.script = [], script
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_v1_endpoint_posts_to_chat_completions(self):
+        server, base = self.serve(lambda h: completion("{}"))
+        for endpoint in (base + "/v1", base, base + "/v1/"):
+            with self.subTest(endpoint=endpoint):
+                self.assertEqual(asks.openai_chat(endpoint, "gemma", 7)("PROMPT"), "{}")
+        self.assertEqual([(m, path) for m, path, _ in server.seen], [("POST", "/v1/chat/completions")] * 3)
+        sent = json.loads(server.seen[0][2])
+        self.assertEqual(sent, {"model": "gemma", "temperature": 0, "seed": 7,
+                                "messages": [{"role": "user", "content": "PROMPT"}]})
+
+    def test_proxy_settings_are_never_used(self):
+        proxy = socket.socket()
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen(8)
+        proxy.settimeout(0.2)
+        self.addCleanup(proxy.close)
+        hits = []
+
+        def accept():
+            while True:
+                try:
+                    conn, _ = proxy.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                conn.settimeout(5)
+                data = b""
+                while b"\r\n\r\n" not in data:  # the request line and headers, then the whole body
+                    data += conn.recv(65536)
+                head, _, body = data.partition(b"\r\n\r\n")
+                length = int(re.search(rb"(?im)^content-length: *(\d+)", head)[1])
+                while len(body) < length:
+                    body += conn.recv(65536)
+                hits.append(head + b"\r\n\r\n" + body)
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                conn.close()
+        threading.Thread(target=accept, daemon=True).start()
+        server, base = self.serve(lambda h: completion("ok"))
+        proxy_url = f"http://127.0.0.1:{proxy.getsockname()[1]}"
+        env = {k: v for k, v in os.environ.items() if k.lower() != "no_proxy"}
+        env.update({k: proxy_url for k in self.PROXY_VARS})
+        with mock.patch.dict(os.environ, env, clear=True):
+            # Control: a default urllib opener honours http_proxy and sends the prompt to the proxy.
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.build_opener().open(urllib.request.Request(
+                    base + "/v1/chat/completions", data=b"PROMPT-VIA-PROXY"), timeout=5)
+            self.assertEqual(len(hits), 1)
+            self.assertIn(b"PROMPT-VIA-PROXY", hits[0])
+            self.assertEqual(asks.openai_chat(base + "/v1", "m", 0)("PROMPT-DIRECT"), "ok")
+        self.assertEqual(len(hits), 1, "the asks client went through the proxy")
+        self.assertEqual(len(server.seen), 1)
+        self.assertIn(b"PROMPT-DIRECT", server.seen[0][2])
+
+    def test_redirects_are_refused(self):
+        sink, sink_base = self.serve(lambda h: completion("stolen"))
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                server, base = self.serve(lambda h, code=code: (code, {"Location": sink_base + "/v1/chat/completions"},
+                                                                b""))
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    asks.openai_chat(base + "/v1", "m", 0)("PROMPT")
+                self.assertEqual(ctx.exception.code, code)
+                self.assertEqual(len(server.seen), 1)
+        self.assertEqual(sink.seen, [], "a redirect carried the prompt to another server")
+
+    def test_generate_over_http_skips_bad_replies_and_continues(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        conn = asks.connect(Path(tmp.name) / "s.sqlite")
+        self.addCleanup(conn.close)
+        replies = {"oMLX": [completion(None), (200, {}, b'{"choices": []}')],
+                   "Deploys": [completion(json.dumps({"asks_pl": PL, "asks_en": EN}))]}
+
+        def script(h):
+            prompt = json.loads(h.server.seen[-1][2])["messages"][0]["content"]
+            return replies["oMLX" if "Title: oMLX" in prompt else "Deploys"].pop(0)
+        server, base = self.serve(script)
+        logs = []
+        out = asks.generate(conn, GenerateTest.DOCS, asks.openai_chat(base + "/v1", "m", 0), "g", "m",
+                            log=logs.append)
+        self.assertEqual(out, {"written": 1, "existing": 0, "skipped": 1})
+        self.assertEqual(len(server.seen), 3)
+        self.assertEqual([r["reason"] for r in logs], ["IndexError"])
 
 
 class ExportTest(Sidecar):
