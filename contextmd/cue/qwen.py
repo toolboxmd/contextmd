@@ -80,7 +80,9 @@ try:
 except ImportError:  # pragma: no cover - allows CPU-only hosts/tests to import helpers
     torch = None  # type: ignore[assignment]
 
-MODELS = {"qwen3-4b": ("Qwen/Qwen3-Reranker-4B", "22e683669bc0f0bd69640a1354a6d0aebcfeede5")}
+MODELS = {"qwen3-4b": ("Qwen/Qwen3-Reranker-4B", "22e683669bc0f0bd69640a1354a6d0aebcfeede5"),
+          # opt-in: a cascade gate_variant or a solo pilot variant (#111); same tokenizer and layout as 4B
+          "qwen3-0.6b": ("Qwen/Qwen3-Reranker-0.6B", "e61197ed45024b0ed8a2d74b80b4d909f1255473")}
 MAX_WINDOW_TOKENS = 6144  # newest window tokens kept; the current message is last
 MAX_TOKENS = 12288  # one packed sequence
 PRE = ("<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and "

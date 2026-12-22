@@ -79,7 +79,7 @@ flowchart TB
         RL["Search: BM25 and vectors over cards"]
         %% RL: #14
         CU["Cue: trained model reads situation text with SDPA or FlexAttention"]
-        %% CU: #101 #99 #13 #4 PR #36 toolboxmd/chromeria PR #227
+        %% CU: #101 #99 #111 #13 #4 PR #36 toolboxmd/chromeria PR #227
         RC["Routing cards: Cue renders, redacts, bounds and admits V2 cards"]
         %% RC: #106
         AK["Asks sidecar: seeded and generated search asks per document version"]

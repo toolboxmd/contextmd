@@ -444,6 +444,31 @@ coerced. Card replies then add `stage2_contract` and `policies` exactly as
 configured. Replies to requests without cards, card replies of a variant
 without them and `/health` do not change.
 
+A variant may opt into a knowledge `cascade`
+([#111](https://github.com/toolboxmd/contextmd/issues/111)), and `model` may
+be `qwen3-0.6b` (`Qwen/Qwen3-Reranker-0.6B`, pinned revision) as well as
+`qwen3-4b`. The cascade acts only on the admitted knowledge cards of card
+requests: pinned entries are never gated, narrowed or capped, and requests
+without cards are answered exactly as without it. Its keys are:
+
+- `gate_variant`: another variant, without a cascade of its own, that scores
+  the admitted knowledge cards first, in the same GPU slot. It needs
+  `gate_min` and `top_m`. If the gate's maximum score is below `gate_min`,
+  the variant scores only the pinned entries; otherwise it scores the pinned
+  entries and the `top_m` best cards in one pass. `serve` loads and warms the
+  gate model before binding, and the start line names it.
+- Without `gate_variant` (one forward pass as usual), `gate_min` applies to
+  the variant's own knowledge maximum; `top_m` is refused, and at least one of
+  `gate_min` and `max_knowledge_cards` is required.
+- `max_knowledge_cards`: keep at most this many of the best remaining
+  knowledge cards.
+
+Every rank breaks ties by received order. A dropped card is absent from
+`scored_ids` and gets the pruned score. Card replies add `cascade_gate_open`,
+`cascade_gate_max`, `cascade_gate_ms`, `cascade_promoted` and
+`cascade_capped_out`. A gate model failure or a non-finite score answers 500,
+and `contextmd-calibrate` refuses cascade variants.
+
 The asks sidecar (`~/.local/share/contextmd/knowledge-sidecar.sqlite`,
 `bin/contextmd-asks`) holds synthetic search asks per document version for
 Stage 1. `seed` imports the audited P2 seed as `seed_v1_audited`;

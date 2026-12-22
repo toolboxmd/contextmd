@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.9.0] - 2026-12-22
+
+### Added
+
+- Cue can pin `qwen3-0.6b` (`Qwen/Qwen3-Reranker-0.6B` at `e61197ed`) and gives variants an opt-in knowledge `cascade`: a two-stage gate (a `gate_variant` scores admitted knowledge cards, `gate_min` opens the gate, `top_m` cards reach the primary model in one pass) or a single-model `gate_min`, plus a per-query `max_knowledge_cards` cap. Pinned entries are never gated or capped, ties go to the card received first, dropped cards are absent from `scored_ids`, and card replies add `cascade_gate_open`, `cascade_gate_max`, `cascade_gate_ms`, `cascade_promoted` and `cascade_capped_out`. Invalid or contradictory cascades refuse the config, a missing or unexpected gate scorer refuses startup, and calibration refuses cascade variants. Variants without a cascade and requests without cards are unchanged (#111)
+
 ## [1.8.0] - 2026-12-22
 
 ### Added
