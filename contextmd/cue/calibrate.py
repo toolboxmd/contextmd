@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import bisect
 import copy
+import errno
 import hashlib
 import json
 import math
@@ -228,11 +229,25 @@ def _guard_provenance(obj: dict, where: str, required=()) -> None:
         _refuse_w4(v, f"{where}: {key}")
 
 
+_ALLOW_MISSING = getattr(os.path, "ALLOW_MISSING", None)  # 3.14, and 3.11 to 3.13 patch releases from mid 2025
+
+
 def _resolve(path) -> Path:
-    """``Path.resolve``, with a symlink loop (a RuntimeError before Python 3.13) as an InputError."""
+    """``Path.resolve``, with a symlink loop, direct or in a parent directory, as an InputError on every Python.
+
+    ``Path.resolve`` raises RuntimeError on a loop before 3.13 and nothing from 3.13 on, so where
+    ``os.path.ALLOW_MISSING`` exists ``realpath`` raises ELOOP instead; elsewhere ``os.stat`` probes for it."""
     try:
-        return Path(path).resolve()
-    except RuntimeError as exc:
+        if _ALLOW_MISSING is not None:
+            return Path(os.path.realpath(path, strict=_ALLOW_MISSING))
+        resolved = Path(path).resolve(strict=False)
+        try:
+            os.stat(path)  # ELOOP for a looping parent directory too
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
+        return resolved
+    except (OSError, RuntimeError) as exc:
         raise InputError(f"{path}: cannot resolve the path ({exc})") from exc
 
 
@@ -1847,7 +1862,7 @@ def _write_new(path, obj) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(obj, indent=2, sort_keys=False, allow_nan=False) + "\n")
-        if path.exists():
+        if os.path.lexists(path):
             raise InputError(f"{path} appeared while writing")
         os.replace(tmp, path)
     finally:
@@ -1862,7 +1877,7 @@ def _refuse_existing(*paths) -> None:
     they are one file, so they are refused everywhere."""
     given = [p for p in paths if p is not None]
     for p in given:
-        if Path(p).exists() or Path(str(p) + ".tmp").exists():
+        if os.path.lexists(p) or os.path.lexists(str(p) + ".tmp"):  # a dangling or looping symlink exists too
             raise InputError(f"{p} already exists; outputs are never overwritten")
     resolved = [_resolve(p) for p in given]
     folded = {str(r).casefold() for r in resolved}

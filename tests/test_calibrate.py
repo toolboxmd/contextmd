@@ -128,6 +128,11 @@ def families(ds, scores):
     return C.prepare(C.parse_dataset(ds, T0), scores)
 
 
+def without_allow_missing():
+    """Run ``_resolve``'s fallback, the path a Python without ``os.path.ALLOW_MISSING`` takes."""
+    return mock.patch.object(C, "_ALLOW_MISSING", None)
+
+
 # ---- Clopper-Pearson --------------------------------------------------------------------------------------
 
 def exact_cdf(k, n, p):
@@ -1187,11 +1192,25 @@ class W4GuardTest(unittest.TestCase):
 
     def test_a_path_that_cannot_resolve_is_an_input_error(self):
         """Astra: before Python 3.13 ``Path.resolve`` raises RuntimeError on a symlink loop."""
-        with mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop from 'loop.json'")):
+        with without_allow_missing(), \
+                mock.patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop from 'loop.json'")):
             with self.assertRaisesRegex(C.InputError, "loop.json: cannot resolve the path .*Symlink loop"):
                 C.guard_path("loop.json")
             with self.assertRaisesRegex(C.InputError, "cannot resolve the path"):
                 C._refuse_existing(self.dir / "policy.json")
+
+    def test_symlink_loops_are_input_errors_on_every_python(self):
+        """Neon: from Python 3.13 ``Path.resolve`` returns a looping path instead of raising."""
+        (self.dir / "loop.json").symlink_to("loop.json")
+        (self.dir / "loop_dir").symlink_to("loop_dir")
+        for fallback in (False, True):
+            with without_allow_missing() if fallback else contextlib.nullcontext():
+                for name in ("loop.json", "loop_dir/policy.json"):
+                    with self.subTest(fallback=fallback, path=name):
+                        with self.assertRaisesRegex(C.InputError, "cannot resolve the path"):
+                            C._resolve(self.dir / name)
+                fresh = self.dir / "fresh.json"
+                self.assertEqual(C._resolve(fresh), fresh.resolve())
 
     def test_paths_are_checked_resolved_before_reading(self):
         w4 = self.dir / "W4_dev"
@@ -1792,14 +1811,29 @@ class CliTest(unittest.TestCase):
                                          message=f"window {w['window_id']!r}: request entries must be a list")
 
     def test_symlink_loops_exit_2(self):
-        """Astra: ``ln -s loop.json loop.json`` as an input or an output is unusable input, not a traceback."""
+        """Astra and Neon: ``ln -s loop.json loop.json`` as an input or an output, or a looping parent directory, is
+        unusable input on every Python, not a traceback, and the link is left as it was."""
         loop = self.dir / "loop.json"
         loop.symlink_to("loop.json")
+        (self.dir / "loop_dir").symlink_to("loop_dir")
         out = self.dir / "policy.json"
         self.paths["dataset"] = loop
         self.assert_clean_exit_2(self.cli("--out-policy", str(out)), out, message="loop.json")
         self.paths["dataset"] = self.dir / "dataset.json"
         self.assert_clean_exit_2(self.cli("--out-policy", str(loop)), message="loop.json")
+        self.assertEqual(os.readlink(loop), "loop.json")
+        self.assert_clean_exit_2(self.cli("--out-policy", str(self.dir / "loop_dir" / "policy.json")),
+                                 message="loop_dir")
+        self.assertEqual(os.readlink(self.dir / "loop_dir"), "loop_dir")
+
+    def test_dangling_output_symlinks_exit_2(self):
+        """Neon: ``ln -s missing.json out.json`` is an existing output, refused, never replaced or followed."""
+        link, out = self.dir / "out.json", self.dir / "policy.json"
+        link.symlink_to("missing.json")
+        for flags in (("--out-policy", str(link)), ("--out-policy", str(out), "--report", str(link))):
+            with self.subTest(flags=flags):
+                self.assert_clean_exit_2(self.cli(*flags), out, self.dir / "missing.json", message="already exists")
+                self.assertEqual(os.readlink(link), "missing.json")
 
     def test_w4_inside_a_score_entry_exits_2_without_a_policy(self):
         """R2-B2, Astra's reproduction: the pilot passes untouched, so only the entry guard keeps the policy out."""
