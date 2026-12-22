@@ -433,6 +433,17 @@ that had to be shortened. A card request with no pinned entries and no
 admitted card answers 200 with `sequences: 0`, `entries_scored: 0` and
 `scored_ids: []` without running a forward pass.
 
+A variant may also set `stage2_contract` (for example `"cue-score/2"`) and
+`policies` in `service.json`, always together: either one calibrated policy
+tuple with exactly `policy_id`, `adapter`, `backend` (`sdpa` or `flex`),
+`instruction_sha` (64 lowercase hex digits) and the finite numbers
+`procedure_min`, `library_min`, `library_inline_min` and `runbook_min`
+(`library_min` below `library_inline_min`), or a non-empty object of named
+tuples. Any invalid value refuses the whole config when it loads; nothing is
+coerced. Card replies then add `stage2_contract` and `policies` exactly as
+configured. Replies to requests without cards, card replies of a variant
+without them and `/health` do not change.
+
 The asks sidecar (`~/.local/share/contextmd/knowledge-sidecar.sqlite`,
 `bin/contextmd-asks`) holds synthetic search asks per document version for
 Stage 1. `seed` imports the audited P2 seed as `seed_v1_audited`;
@@ -479,3 +490,49 @@ All owned by `luke:luke`. The adapter is copied to
   and `~/.local/share/contextmd-cue`, `~/.config/contextmd-cue`,
   `~/.cache/contextmd-cue` and `~/.local/state/contextmd-cue`, then remove
   `cue` and `cue_url` from each machine's `serving.json`.
+
+### Stage-2 calibration
+
+`bin/contextmd-calibrate` ([#108](https://github.com/toolboxmd/contextmd/issues/108))
+produces the `knowledge.json` `policy` block that Chromeria's `serve` mode
+needs before Cue switches to `flex_w8a8`. It takes fresh live windows captured
+by Chromeria's `log` mode, each with its V2 card request, the adjudicated
+grade of every candidate and the delivery state at that hook (reads since the
+last hook, blocked keys, exact-key bytes). The dataset holds transcript text:
+keep it on the machine and never commit it. W4 dev and holdout data are never
+inputs: any dataset, window, tag or path naming W4 is refused, as is any
+window received before `--log-start-ts`.
+
+- `score --config SERVICE.json --flex-variant ID --ref-variant ID --dataset D.json --log-start-ts T --out-flex F.json --out-ref R.json`
+  runs on the GPU host. It loads and warms both variants as `serve` does and
+  scores every window as `/score` does, the flex variant inside
+  `torch.compiler.set_stance("fail_on_recompile")`. Every entry must be
+  admitted and scored in one sequence. Each score file pins the variant,
+  model, adapter, quantization, backend, compile, instruction SHA, recompiles
+  and largest sequence count. Run it with the service venv
+  (`~/.local/share/contextmd-cue/venv`) from a checkout of the deployed commit.
+- `calibrate --dataset D.json --flex F.json --ref R.json --log-start-ts T --policy-id ID [--gate-profile release|pilot] [--out-policy P.json] [--report REPORT.json]`
+  needs no GPU or third-party package. It checks that both score files saw
+  identical inputs, splits whole families into a calibration and a
+  verification half (`half` on each window, or `--assign-halves`) and replays
+  production delivery: procedures first, then score order; a fully read key
+  (`target ?? self`) or a blocked key is skipped, a partial read is not, and
+  each entry is delivered once per context epoch; 2,000 bytes per hook and
+  8,000 per run, with an inline Library entry that does not fit downgraded to
+  `Read <pointer> in full.` at its rank. It searches every tuple from -6 to 6
+  in steps of 0.5 (library below inline) on the calibration half, freezes the
+  best and verifies it on the other half against both scorers.
+
+Both profiles require at least 180 windows and 90 per half, family-disjoint
+halves, at most 1% flex-vs-bf16 fire flips at each of the four boundaries, a
+one-sided 95% Clopper-Pearson bound of at most 5% over all-negative control
+families, zero recompiles, one sequence per window and no replay violation.
+`release` (the default) adds 100 positive families per boundary and 100
+control families in each half, precision and recall of at least 0.90 (inline
+0.95 and 0.70) and no undefined ratio. A `pilot` policy id must contain
+`pilot` and a release id must not, so a pilot block is never mistaken for a
+release one. The report records drift, flips, delivery metrics per boundary
+and per procedure and every failed gate. Exit 0 writes the policy file; exit 1
+(a failed gate) and exit 2 (unusable input) write none. Outputs are never
+overwritten. `--workers` spreads the search over processes with identical
+results.

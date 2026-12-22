@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.0] - 2026-12-22
+
+### Added
+
+- bin/contextmd-calibrate chooses the four Stage-2 thresholds on fresh live windows, verifies flex_w8a8 against sdpa_bf16 on a family-disjoint half (at most 1% fire flips per boundary, zero recompiles, one sequence) and writes the knowledge.json policy block only when every gate passes; Cue card replies echo a variant's optional stage2_contract and policies (#108)
+
 ## [1.7.0] - 2026-12-22
 
 ### Added
