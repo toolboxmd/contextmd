@@ -466,11 +466,20 @@ class CascadeFailure(Exception):
         super().__init__(f"{stage}: {error}")
 
 
-def run_cascade(cascade: Cascade, entries: list[dict], text: str, plan, gate_plan, score, gate_scorer):
+def _no_docs_info(scorer, pre) -> dict:
+    """What ``qwen.Scorer.score`` returns as info for no docs, without calling it: no sequence is run."""
+    prefix_ids, cut = pre
+    return {"window_tokens": len(prefix_ids) - len(scorer.pre) - len(scorer.head), "window_cut": cut,
+            "sequences": 0}
+
+
+def run_cascade(cascade: Cascade, entries: list[dict], text: str, plan, gate_plan, score, gate_scorer,
+                scorer):
     """Score one admitted card request through ``cascade``, inside the GPU gate. Nothing is encoded here.
 
     ``plan`` is ``routing.plan(entries, text, scorer)``; ``gate_plan`` is ``routing.plan`` of the admitted
     knowledge cards alone on ``gate_scorer`` (None when there is no gate scorer or no admitted knowledge card).
+    ``score`` is the bound ``scorer.score``; with nothing to score it is not called at all.
     Pinned entries are always scored and kept. Returns ``(selected_idx, scores, info, fields)``: the kept
     entries in received order, their primary scores, the primary ``score`` info and the additive reply keys.
     Raises ``CascadeFailure`` (HTTP 500); a ``score`` failure propagates as in the single-stage path.
@@ -481,7 +490,10 @@ def run_cascade(cascade: Cascade, entries: list[dict], text: str, plan, gate_pla
     gate_ms = 0.0
     if cascade.gate_variant is None:  # one forward pass, exactly as without a cascade
         primary_idx = plan.selected
-        scores, info = score(text, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
+        if primary_idx:
+            scores, info = score(text, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
+        else:
+            scores, info = [], _no_docs_info(scorer, plan.pre)
     else:
         gate_max, kept = None, []
         gate_admitted = [] if gate_plan is None else [knowledge[j] for j in gate_plan.selected]
@@ -504,15 +516,17 @@ def run_cascade(cascade: Cascade, entries: list[dict], text: str, plan, gate_pla
                 kept = sorted(i for _, i in ranked[:cascade.top_m])
         # A subset of the planned pack: the already-encoded token lists, in received order, one sequence.
         primary_idx = sorted(pinned + kept)
-        scores, info = score(text, [plan.docs[pos[i]] for i in primary_idx], pre=plan.pre,
-                             doc_tokens=[plan.doc_tokens[pos[i]] for i in primary_idx])
+        if primary_idx:
+            scores, info = score(text, [plan.docs[pos[i]] for i in primary_idx], pre=plan.pre,
+                                 doc_tokens=[plan.doc_tokens[pos[i]] for i in primary_idx])
+        else:  # gate closed and nothing pinned: no primary call, no forward pass
+            scores, info = [], _no_docs_info(scorer, plan.pre)
     scores = list(scores)
     if len(scores) != len(primary_idx):
         raise CascadeFailure("score_count", "primary")
-    primary = dict(zip(primary_idx, scores))
-    scored_knowledge = [i for i in primary_idx if "card" in entries[i]]
-    if not all(_finite(primary[i]) for i in scored_knowledge):
+    if not all(_finite(s) for s in scores):  # pinned and knowledge alike: every reply score is a real number
         raise CascadeFailure("non_finite_score", "primary")
+    primary = dict(zip(primary_idx, scores))
     if cascade.gate_variant is None:
         gate_max = max((primary[i] for i in knowledge), default=None)
         gate_open = gate_max is not None and (cascade.gate_min is None or gate_max >= cascade.gate_min)
@@ -551,8 +565,8 @@ def make_server(host: str, port: int, variant: Variant, scorer,
         raise ValueError(f"{variant.id}: cascade.gate_variant {cascade.gate_variant!r} needs a gate_scorer")
     if not gated and gate_scorer is not None:
         raise ValueError(f"{variant.id}: a gate_scorer was given but the variant has no cascade.gate_variant")
-    if cascade is not None and not _card_scorer(scorer):
-        raise ValueError(f"{variant.id}: a cascade needs a card scorer (score, prefix, doc, count and suf)")
+    if cascade is not None and not (_card_scorer(scorer) and hasattr(scorer, "pre") and hasattr(scorer, "head")):
+        raise ValueError(f"{variant.id}: a cascade needs a card scorer (score, prefix, doc, count, suf, pre and head)")
     if gated and not _card_scorer(gate_scorer):
         raise ValueError(f"{variant.id}: the gate_scorer needs score, prefix, doc, count and suf")
     score = scorer.score if callable(getattr(scorer, "score", None)) else scorer
@@ -617,12 +631,16 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 except Exception as exc:  # a tokenizer failure answers, never drops the call
                     return self.reply(500, {"error": type(exc).__name__})
                 selected_idx, selected_docs = plan.selected, plan.docs
-                knowledge = [entries[i] for i in plan.selected if "card" in entries[i]]
-                if gated and knowledge:  # the gate model's own cards and prefix, sized before the GPU gate
+                knowledge_idx = [i for i in plan.selected if "card" in entries[i]]
+                if gated and knowledge_idx:  # the gate model's own cards and prefix, sized before the GPU gate
                     try:
-                        gate_plan = routing.plan(knowledge, text, gate_scorer)
-                    except routing.Rejected as exc:
-                        return self.reply(400, exc.body)
+                        gate_plan = routing.plan([entries[i] for i in knowledge_idx], text, gate_scorer)
+                    except routing.Rejected as exc:  # its index is into the knowledge slice: name the entry
+                        body = dict(exc.body)
+                        j = body.get("index")
+                        if not isinstance(j, bool) and isinstance(j, int) and 0 <= j < len(knowledge_idx):
+                            body["index"] = knowledge_idx[j]
+                        return self.reply(400, body)
                     except Exception as exc:
                         return self.reply(500, {"error": type(exc).__name__})
             else:
@@ -657,7 +675,7 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                         sel_scores, info = score(text, selected_docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
                     else:
                         selected_idx, sel_scores, info, cascade_fields = run_cascade(
-                            cascade, entries, text, plan, gate_plan, score, gate_scorer)
+                            cascade, entries, text, plan, gate_plan, score, gate_scorer, scorer)
                 except CascadeFailure as exc:
                     self.reply(500, exc.body)
                     return

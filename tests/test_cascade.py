@@ -110,6 +110,17 @@ def spec(cascade=None, threshold=0.5, instruction="Judge the entry.", **kw):
 
 
 TWO = {"gate_variant": "q06b", "gate_min": 1.0, "top_m": 3}
+WINDOW = service.W.window([("user", "Open the PR and deploy")])
+# NaN, both infinities, a bool and non-numbers: none is a score a reply may carry.
+NON_FINITE = (float("nan"), float("inf"), float("-inf"), True, "0.5", None)
+
+
+def no_docs_info(scorer):
+    """What the real ``qwen.Scorer.score`` reports for no docs on ``request``'s window (its own fresh call)."""
+    fresh = Scripted({}, instruction=scorer.instruction)
+    scores, info = fresh.score(WINDOW, [])
+    assert (scores, fresh.forwards) == ([], [])
+    return info
 
 
 class Server:
@@ -307,6 +318,9 @@ class MakeServerTest(unittest.TestCase):
         bare = lambda text, docs: ([0.0] * len(docs), {})  # noqa: E731
         with self.assertRaisesRegex(ValueError, "a cascade needs a card scorer"):
             self.make(service.Variant("q4b", spec({"gate_min": 1.0})), bare)
+        headless = mock.Mock(spec=["score", "prefix", "doc", "count", "suf"])  # no pre and head to size a window
+        with self.assertRaisesRegex(ValueError, "a cascade needs a card scorer .*pre and head"):
+            self.make(service.Variant("q4b", spec({"gate_min": 1.0})), headless)
         with self.assertRaisesRegex(ValueError, "gate_scorer needs score, prefix"):
             self.make(service.Variant("q4b", spec(TWO)), Scripted({}), bare)
         self.make(service.Variant("q4b", spec()), bare)  # no cascade: a bare callable still serves legacy
@@ -395,11 +409,45 @@ class TwoStageTest(Server, unittest.TestCase):
         code, out = self.post(url, request(self.KNOW))
         self.assertEqual(code, 200, out)
         self.assertEqual(len(self.gate.forwards), 1)
-        self.assertEqual(self.primary.forwards, [])
+        self.assertEqual((self.primary.calls, self.primary.forwards), ([], []))  # score() is never called
         self.assertEqual((out["sequences"], out["entries_scored"], out["scored_ids"]), (0, 0, []))
+        info = no_docs_info(self.primary)
+        self.assertEqual(info["sequences"], 0)
+        self.assertGreater(info["window_tokens"], 0)
+        self.assertEqual({k: out[k] for k in info}, info)  # exactly qwen.Scorer.score's empty-docs info
+        self.assertIs(out["window_cut"], False)
         self.assertTrue(all(v == -3.0 for v in out["scores"].values()))
         self.assertFalse(out["cascade_gate_open"])
         self.assertEqual(out["cascade_promoted"], 0)
+
+    def test_gate_closed_without_pinned_survives_a_raising_primary(self):
+        url = self.serve({"gate_variant": "q06b", "gate_min": 10.0, "top_m": 3})
+        self.primary.fail = RuntimeError("CUDA out of memory")
+        code, out = self.post(url, request(self.KNOW))
+        self.assertEqual(code, 200, out)
+        self.assertEqual((self.primary.calls, self.primary.forwards), ([], []))
+        self.assertEqual((out["sequences"], out["scored_ids"], out["cascade_gate_open"]), (0, [], False))
+        self.primary.fail = None
+        self.assertEqual({k: out[k] for k in ("window_tokens", "window_cut", "sequences")},
+                         no_docs_info(self.primary))
+
+    def test_non_finite_pinned_score_is_500_with_the_gate_open(self):
+        url = self.serve({**TWO, "max_knowledge_cards": 2})
+        for bad in NON_FINITE:
+            with self.subTest(bad=bad):
+                self.primary.table["P1"] = bad
+                code, out = self.post(url, request([self.PINS[0], *self.KNOW, self.PINS[1]]))
+                self.assertEqual((code, out), (500, {"error": "non_finite_score", "stage": "primary"}))
+
+    def test_non_finite_pinned_score_is_500_with_the_gate_closed(self):
+        url = self.serve({"gate_variant": "q06b", "gate_min": 10.0, "top_m": 3})
+        for bad in NON_FINITE:
+            with self.subTest(bad=bad):
+                self.primary.table["P0"] = bad
+                self.primary.calls.clear()
+                code, out = self.post(url, request([self.PINS[0], *self.KNOW, self.PINS[1]]))
+                self.assertEqual((code, out), (500, {"error": "non_finite_score", "stage": "primary"}))
+                self.assertEqual([[key(d) for d in c[0]] for c in self.primary.calls], [["P0", "P1"]])
 
     def test_gate_open_without_pinned(self):
         url = self.serve({"gate_variant": "q06b", "gate_min": 0.0, "top_m": 2})
@@ -421,7 +469,7 @@ class TwoStageTest(Server, unittest.TestCase):
         code, out = self.post(url, request(self.KNOW[:2]))
         self.assertEqual(code, 200, out)
         self.assertEqual((self.gate.calls, len(self.gate._docs)), ([], 0))  # not even planned
-        self.assertEqual(primary.forwards, [])
+        self.assertEqual((primary.calls, primary.forwards), ([], []))
         self.assertEqual((out["cards_admitted"], out["scored_ids"], out["sequences"]), (0, [], 0))
         self.assertEqual({k: out[k] for k in CASCADE_KEYS},
                          {"cascade_gate_open": False, "cascade_gate_max": None, "cascade_gate_ms": 0.0,
@@ -492,7 +540,41 @@ class TwoStageTest(Server, unittest.TestCase):
         code, out = self.post(url, request([self.PINS[0], *self.KNOW]))
         self.assertEqual(code, 400, out)
         self.assertEqual(out["error"], "fixed_pack_oversize")
+        self.assertIsNone(out["index"])
         self.assertEqual((self.marks, self.primary.calls, oversize.calls), ([], [], []))
+
+    def test_gate_card_rejection_names_the_original_index(self):
+        self.gate.suf = [0] * routing.WRAPPED_CAP  # only the gate model's labels can never fit
+        url = self.serve(TWO)
+        entries = [self.PINS[0], self.PINS[1], *self.KNOW]
+        code, out = self.post(url, request(entries))
+        self.assertEqual(code, 400, out)
+        self.assertEqual((out["error"], out["entry"], out["index"]), ("card_envelope", "library/k0.md", 2))
+        self.assertEqual(entries[out["index"]]["id"], out["entry"])
+        self.assertEqual((self.marks, self.primary.calls, self.gate.calls), ([], [], []))
+
+    def test_gate_rejection_index_maps_through_interleaved_pins(self):
+        url = self.serve(TWO)
+        entries = [self.KNOW[0], self.PINS[0], self.KNOW[1], self.PINS[1], self.KNOW[2]]
+        real = routing.plan
+
+        def plan(es, window, scorer):
+            if scorer is self.gate:
+                raise routing.Rejected("card_envelope", es[1]["id"], 1, reason="test")
+            return real(es, window, scorer)
+        with mock.patch.object(routing, "plan", plan):
+            code, out = self.post(url, request(entries))
+        self.assertEqual(code, 400, out)
+        self.assertEqual((out["entry"], out["index"], out["reason"]), ("library/k1.md", 2, "test"))
+        for bad in (7, -1, True, "1"):  # anything but an index into the knowledge slice is passed through
+            with self.subTest(bad=bad):
+                def plan(es, window, scorer, bad=bad):
+                    if scorer is self.gate:
+                        raise routing.Rejected("card_envelope", None, bad)
+                    return real(es, window, scorer)
+                with mock.patch.object(routing, "plan", plan):
+                    code, out = self.post(url, request(entries))
+                self.assertEqual((code, out["index"]), (400, bad))
 
     def test_gate_tokenizer_failure_is_500_before_the_gpu_gate(self):
         broken = Scripted(self.gate.table, instruction="Gate the entry.", fail_on="K4")
@@ -579,10 +661,32 @@ class SingleStageTest(Server, unittest.TestCase):
             if 0 <= 12288 - len(primary.prefix(window)[0]) < 20:
                 break
         url = self.start(service.Variant("q4b", spec({"max_knowledge_cards": 2})), primary)
+        primary.fail = RuntimeError("CUDA out of memory")  # never reached: nothing is admitted
         code, out = self.post(url, request([kn(0)]))
         self.assertEqual(code, 200, out)
+        self.assertEqual((primary.calls, primary.forwards), ([], []))
         self.assertEqual((out["cascade_gate_open"], out["cascade_gate_max"], out["cascade_promoted"]),
                          (False, None, 0))
+        primary.fail = None
+        info = no_docs_info(primary)
+        self.assertEqual(info["sequences"], 0)
+        self.assertEqual({k: out[k] for k in info}, info)
+
+    def test_non_finite_pinned_score_is_500(self):
+        for cascade in ({"gate_min": 0.0}, {"gate_min": 2.5}, {"max_knowledge_cards": 1}):  # open, closed, cap
+            url = self.serve(cascade)
+            for bad in NON_FINITE:
+                with self.subTest(cascade=cascade, bad=bad):
+                    self.primary.table["P1"] = bad
+                    code, out = self.post(url, request(self.ENTRIES))
+                    self.assertEqual((code, out), (500, {"error": "non_finite_score", "stage": "primary"}))
+
+    def test_non_cascade_variant_keeps_legacy_non_finite_scores(self):
+        self.primary.table["P1"] = float("nan")
+        url = self.start(service.Variant("q4b", spec()), self.primary)
+        code, raw = self.raw_post(url, request(self.ENTRIES))
+        self.assertEqual(code, 200, raw)
+        self.assertIn(b'"agentsmd-p1": NaN', raw)
 
     def test_non_finite_knowledge_score_is_500(self):
         self.primary.table["K2"] = float("nan")
