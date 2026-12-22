@@ -97,14 +97,24 @@ class VariantTest(unittest.TestCase):
                  ({**POLICY, "instruction_sha": None}, "instruction_sha"),
                  ({**POLICY, "library_min": 2.5}, "below"), ({**POLICY, "library_min": 3}, "below")]
         for key in ("procedure_min", "library_min", "library_inline_min", "runbook_min"):
-            for bad in (True, False, "0.5", None, float("nan"), float("inf"), float("-inf"), [1.0]):
+            for bad in (True, False, "0.5", None, float("nan"), float("inf"), float("-inf"), [1.0], 10 ** 400,
+                        -(10 ** 400)):
                 cases.append(({**POLICY, key: bad}, key))
+        for key in ("policy_id", "adapter"):
+            for bad in (f" {POLICY[key]}", f"{POLICY[key]} ", f"{POLICY[key]}\u3000"):
+                cases.append(({**POLICY, key: bad}, f"{key} .*surrounding whitespace"))
         for policy, pattern in cases:
             with self.subTest(policy=policy):
                 self.bad(staged(policy), pattern)
                 service.validate_policy(POLICY)
                 with self.assertRaisesRegex(ValueError, pattern):
                     service.validate_policy(policy)
+
+    def test_named_policy_keys_have_no_surrounding_whitespace(self):
+        for name in (" release", "release ", "\u00a0release"):
+            with self.subTest(name=name):
+                self.bad(staged({"release": POLICY, name: POLICY}), "policy names .*surrounding whitespace")
+        service.Variant("v", staged({"release": POLICY, "pilot": {**POLICY, "policy_id": "flex-pilot-1"}}))
 
     def test_load_config_refuses_any_bad_variant(self):
         cfg = json.loads((ROOT / "deploy/cue/service.example.json").read_text())

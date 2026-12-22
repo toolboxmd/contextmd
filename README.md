@@ -500,39 +500,54 @@ by Chromeria's `log` mode, each with its V2 card request, the adjudicated
 grade of every candidate and the delivery state at that hook (reads since the
 last hook, blocked keys, exact-key bytes). The dataset holds transcript text:
 keep it on the machine and never commit it. W4 dev and holdout data are never
-inputs: any dataset, window, tag or path naming W4 is refused, as is any
-window received before `--log-start-ts`.
+inputs: a W4 marker (`w4`, `w4_dev`, `fromW4_dev`, `w-4_holdout`, fullwidth
+forms; not `w40`) in any provenance or identity field, score-file metadata or
+input path, as given or resolved through symlinks, is refused before the file
+is read, as is any window received before `--log-start-ts`. Timestamps are
+epoch seconds; one above `1e11` (milliseconds) is refused. An entry id names
+one entry type in the whole dataset.
 
 - `score --config SERVICE.json --flex-variant ID --ref-variant ID --dataset D.json --log-start-ts T --out-flex F.json --out-ref R.json`
   runs on the GPU host. It loads and warms both variants as `serve` does and
   scores every window as `/score` does, the flex variant inside
-  `torch.compiler.set_stance("fail_on_recompile")`. Every entry must be
-  admitted and scored in one sequence. Each score file pins the variant,
+  `torch.compiler.set_stance("fail_on_recompile")`. Config, variants,
+  requests and `set_stance` are checked before any model loads, and the
+  variants load one at a time (the flex model is released before the
+  reference loads). Every entry must be admitted and scored in one sequence.
+  Each score file records its `--log-start-ts` and pins the variant,
   model, adapter, quantization, backend, compile, instruction SHA, recompiles
   and largest sequence count. Run it with the service venv
   (`~/.local/share/contextmd-cue/venv`) from a checkout of the deployed commit.
 - `calibrate --dataset D.json --flex F.json --ref R.json --log-start-ts T --policy-id ID [--gate-profile release|pilot] [--out-policy P.json] [--report REPORT.json]`
   needs no GPU or third-party package. It checks that both score files saw
-  identical inputs, splits whole families into a calibration and a
-  verification half (`half` on each window, or `--assign-halves`) and replays
-  production delivery: procedures first, then score order; a fully read key
+  identical inputs (Library and Runbook card digests, procedures without one)
+  and were scored with this `--log-start-ts`, splits whole families into a
+  calibration and a verification half (`half` on each window, or
+  `--assign-halves`) and replays production delivery: procedures first, then score order; a fully read key
   (`target ?? self`) or a blocked key is skipped, a partial read is not, and
   each entry is delivered once per context epoch; 2,000 bytes per hook and
   8,000 per run, with an inline Library entry that does not fit downgraded to
   `Read <pointer> in full.` at its rank. It searches every tuple from -6 to 6
-  in steps of 0.5 (library below inline) on the calibration half, freezes the
-  best and verifies it on the other half against both scorers.
+  in steps of 0.5 (library below inline) on the calibration half, skipping
+  tuples that fail a gate there (including a replay byte violation, such as
+  an early delivery that leaves later exact-key bytes over the run cap),
+  replays the best exactly, requires every search counter to match that
+  replay, and verifies it on the other half against both scorers.
 
 Both profiles require at least 180 windows and 90 per half, family-disjoint
-halves, at most 1% flex-vs-bf16 fire flips at each of the four boundaries, a
+halves, at most 1% flex-vs-bf16 fire flips at each of the four boundaries on
+each half (the inline boundary counts inline-eligible Library entries only), a
 one-sided 95% Clopper-Pearson bound of at most 5% over all-negative control
 families, zero recompiles, one sequence per window and no replay violation.
-`release` (the default) adds 100 positive families per boundary and 100
-control families in each half, precision and recall of at least 0.90 (inline
-0.95 and 0.70) and no undefined ratio. A `pilot` policy id must contain
-`pilot` and a release id must not, so a pilot block is never mistaken for a
-release one. The report records drift, flips, delivery metrics per boundary
-and per procedure and every failed gate. Exit 0 writes the policy file; exit 1
-(a failed gate) and exit 2 (unusable input) write none. Outputs are never
-overwritten. `--workers` spreads the search over processes with identical
-results.
+`release` (the default) adds, in each half, 100 families per boundary with
+an eligible positive pair at the chosen tuple (after full-read, blocked-key
+and once-per-epoch suppression) and 100 control families, precision and
+recall of at least 0.90 (inline 0.95 and 0.70) and no undefined ratio. A
+`pilot` policy id must contain `pilot` as a token delimited by `-`, `_` or `.`
+(not `copilot`) and a release id must not, so a pilot block is never mistaken
+for a release one. The report records drift and flips on both halves,
+delivery metrics per boundary and per procedure, eligible support and every
+failed gate. Exit 0 writes the policy file; exit 1 (a failed gate) and exit 2
+(unusable input, with no traceback) write none. Outputs are never overwritten
+and must be distinct files. `--workers` spreads the search over processes with
+identical results.

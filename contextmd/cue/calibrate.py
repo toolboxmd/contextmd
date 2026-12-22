@@ -18,15 +18,17 @@ Two layers:
   (``LABEL_CONTRACT.md:227-245``). The ``knowledge.json`` ``policy`` block is returned only when every gate of
   the active profile passes.
 
-Fail-closed rules: a dataset or window naming W4 (``w4``, ``w4_dev``, ``w4_holdout``, ``w4_splits``, any case),
-a window received before ``log_start_ts`` or without a finite timestamp, a missing decision, a family in both
-halves or any flex/reference digest mismatch is an ``InputError``; nothing is calibrated. Insufficient data,
-no feasible tuple, flips over 1% at any boundary, a recompile, a second sequence or any replay violation is a
-gate failure. Both mean no policy.
+Fail-closed rules: a W4 marker (``w4``, ``w4_dev``, ``fromW4_dev``, ``w-4_holdout``, fullwidth forms, any case;
+not ``w40``) in any provenance or identity field, score-file metadata or input path (as given or resolved), a
+window received before ``log_start_ts``, a timestamp that is not epoch seconds, a missing decision, an id under
+two entry types, a family in both halves or any flex/reference digest, card or ``log_start_ts`` mismatch is an
+``InputError``; nothing is calibrated. Insufficient data or eligible support, no feasible tuple, a search counter
+the exact replay does not reproduce, flips over 1% at any boundary of either half, a recompile, a second sequence
+or any replay violation is a gate failure. Both mean no policy.
 
 Dataset (``contextmd-calibrate-dataset/1``, private, never committed; ``request`` holds transcript text)::
 
-    {"schema": "contextmd-calibrate-dataset/1", "dataset": NAME, "source": NAME,
+    {"schema": "contextmd-calibrate-dataset/1", "dataset": NAME, "source": NAME,  # received_at: epoch seconds
      "split": ..., "origin": ..., "tags": [...],                       # optional provenance, W4-checked
      "windows": [{"window_id", "family_id", "session_id", "epoch", "run_id", "seq", "received_at",
                   "half": "calibration" | "verification",            # absent everywhere with --assign-halves
@@ -52,6 +54,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -77,17 +80,27 @@ HALVES = ("calibration", "verification")
 PROFILES = ("release", "pilot")
 TYPES = ("procedure", "library", "runbook")
 PROVENANCE = ("dataset", "source", "split", "origin", "tags")
+IDENTITY = ("window_id", "family_id", "session_id", "run_id", "epoch")  # W4-checked like provenance
+MAX_EPOCH_SECONDS = 1e11  # later than year 5138: a larger timestamp is milliseconds, not seconds
 POLICY_KEYS = ("policy_id", "adapter", "backend", "instruction_sha", "procedure_min", "library_min",
                "library_inline_min", "runbook_min")
-_W4 = re.compile(r"(?<![a-z0-9])w4(?![0-9])", re.IGNORECASE)
+# A W4 marker, matched after NFKC and casefolding: a standalone ``w4`` (``w-4``, ``w_4``, ...), or ``w4`` with a
+# split word anywhere inside a name (``fromW4_dev``, ``B3W4_holdout``). ``w40`` and ``aw4`` are not markers.
+_W4 = re.compile(r"(?<![a-z0-9])w[-_. ]?4(?![0-9])|w[-_. ]?4[-_. ]?(?:dev|hold[-_. ]?out|splits?|test|eval)",
+                 re.ASCII)
+_PILOT = re.compile(r"(?:^|[-_.])pilot(?:$|[-_.])", re.ASCII | re.IGNORECASE)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 PROCEDURE, LIBRARY, RUNBOOK = 0, 1, 2
 TEXT, POINTER, INLINE, DOWNGRADE = "text", "pointer", "inline", "downgrade"
-# Packed counter layout: (tp, fp, fn) for each boundary in BOUNDARIES order, then delivered bytes, then
-# failed control families. Each field is 64 bits wide inside one Python integer.
-N_FIELDS = 14
-BYTES_F, CONTROL_F = 12, 13
+# Counter layout: (tp, fp, fn) for each boundary in BOUNDARIES order, delivered bytes, failed control families,
+# byte violations (hooks over 2,000 bytes or runs over 8,000, exact-key bytes included), then per boundary the
+# families with an eligible positive pair (eligible support). The search packs each field 64 bits wide into one
+# Python integer.
+N_FIELDS = 19
+BYTES_F, CONTROL_F, VIOLATION_F, SUPPORT_F = 12, 13, 14, 15
+FIELDS = tuple(f"{b}_{m}" for b in BOUNDARIES for m in ("tp", "fp", "fn")) + (
+    "delivered_bytes", "failed_controls", "byte_violations", *(f"{b}_eligible_families" for b in BOUNDARIES))
 _WIDTH = 64
 _MASK = (1 << _WIDTH) - 1
 
@@ -117,7 +130,18 @@ def _text(v) -> bool:
 
 
 def _number(v) -> bool:
-    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+    """A finite non-boolean number; an integer too large for a float is not one (never OverflowError)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except OverflowError:
+        return False
+
+
+def _seconds(v) -> bool:
+    """Finite positive epoch seconds; milliseconds (above ``MAX_EPOCH_SECONDS``) are refused by the callers."""
+    return _number(v) and v > 0
 
 
 def _count(v) -> bool:
@@ -136,8 +160,12 @@ def _utf8(s: str, where: str) -> int:
 
 
 def canonical_sha(obj) -> str:
-    """SHA-256 of sorted-key, compact, ASCII JSON: the input digest both scorers must agree on."""
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    """SHA-256 of sorted-key, compact, ASCII JSON: the input digest both scorers must agree on. A non-finite
+    number or anything JSON cannot encode is an InputError."""
+    try:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InputError(f"not canonical JSON ({exc})") from exc
     return hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
@@ -145,13 +173,34 @@ def instruction_sha(instruction: str) -> str:
     return hashlib.sha256(instruction.encode()).hexdigest()
 
 
+def _fold(s: str) -> str:
+    """NFKC, casefolded, without format characters: fullwidth ``\uff57\uff14`` and ``w\u200b4`` read as ``w4``."""
+    s = unicodedata.normalize("NFKC", s)
+    s = "".join(c for c in s if unicodedata.category(c) != "Cf")
+    return unicodedata.normalize("NFKC", s.casefold())
+
+
 def names_w4(value) -> bool:
-    """True when a provenance value names W4 (``w4``, ``W4-dev``, ``w4_holdout``, ``w4_splits.json``, ...)."""
+    """True when a value names W4 (``w4``, ``W4-dev``, ``w4_holdout``, ``w4_splits.json``, ``fromW4_dev``,
+    ``w-4_holdout``, fullwidth forms, ...)."""
     if isinstance(value, str):
-        return _W4.search(value) is not None
+        return _W4.search(_fold(value)) is not None
     if isinstance(value, (list, tuple)):
         return any(names_w4(v) for v in value)
+    if isinstance(value, dict):
+        return any(names_w4(k) or names_w4(v) for k, v in value.items())
     return False
+
+
+def _refuse_w4(value, where: str) -> None:
+    if names_w4(value):
+        raise InputError(f"{where} names W4 ({value!r}); W4 dev and holdout are never calibration data")
+
+
+def _guard_identity(obj: dict, where: str) -> None:
+    for key in IDENTITY:
+        if key in obj:
+            _refuse_w4(obj[key], f"{where}: {key}")
 
 
 def _guard_provenance(obj: dict, where: str, required=()) -> None:
@@ -166,20 +215,30 @@ def _guard_provenance(obj: dict, where: str, required=()) -> None:
                 raise InputError(f"{where}: tags must be a list of names")
         elif not _text(v):
             raise InputError(f"{where}: {key} must be a non-empty name")
-        if names_w4(v):
-            raise InputError(f"{where}: {key} names W4 ({v!r}); W4 dev and holdout are never calibration data")
+        _refuse_w4(v, f"{where}: {key}")
 
 
 def guard_path(path) -> None:
-    """Refuse any input path that names W4."""
-    if names_w4(str(path)):
-        raise InputError(f"{path}: the path names W4; W4 dev and holdout are never calibration data")
+    """Refuse an input path that names W4, as given or resolved (relative paths inside a W4 directory and symlinks
+    into one), before anything opens it."""
+    resolved = str(Path(path).resolve())
+    for form in (str(path), resolved):
+        if names_w4(form):
+            raise InputError(f"{path}: the path names W4 ({form}); W4 dev and holdout are never calibration data")
+
+
+def check_seconds(value, what: str) -> float:
+    """Finite positive epoch seconds, or InputError; a millisecond timestamp is named as such."""
+    if not _seconds(value):
+        raise InputError(f"{what} must be finite positive epoch seconds")
+    if value > MAX_EPOCH_SECONDS:
+        raise InputError(f"{what} {value} is above {MAX_EPOCH_SECONDS:.0e}: expected epoch seconds, not "
+                         "milliseconds")
+    return float(value)
 
 
 def check_log_start(log_start_ts) -> float:
-    if not _number(log_start_ts) or log_start_ts <= 0:
-        raise InputError("log_start_ts must be finite positive epoch seconds")
-    return float(log_start_ts)
+    return check_seconds(log_start_ts, "log_start_ts")
 
 
 # ---- the dataset ------------------------------------------------------------------------------------------
@@ -281,7 +340,7 @@ def parse_dataset(dataset, log_start_ts, *, require_halves: bool = True, assign:
     raw = dataset.get("windows")
     if not isinstance(raw, list) or not raw:
         raise InputError("dataset: windows must be a non-empty list")
-    windows, ids = [], set()
+    windows, ids, kinds = [], set(), {}
     for i, w in enumerate(raw):
         where = f"window {i}"
         if not isinstance(w, dict):
@@ -289,12 +348,11 @@ def parse_dataset(dataset, log_start_ts, *, require_halves: bool = True, assign:
         if _text(w.get("window_id")):
             where = f"window {w['window_id']!r}"
         _guard_provenance(w, where)
+        _guard_identity(w, where)
         extra = set(w) - _WINDOW_KEYS
         if extra:
             raise InputError(f"{where}: unknown keys {sorted(extra)}")
-        ts = w.get("received_at")
-        if not _number(ts):
-            raise InputError(f"{where}: received_at must be finite epoch seconds")
+        ts = check_seconds(w.get("received_at"), f"{where}: received_at")
         if ts < log_start_ts:
             raise InputError(f"{where}: received_at {ts} precedes log_start_ts {log_start_ts}; only fresh "
                              "live windows calibrate")
@@ -338,6 +396,11 @@ def parse_dataset(dataset, log_start_ts, *, require_halves: bool = True, assign:
             if cand.id in seen:
                 raise InputError(f"{where}: duplicate candidate {cand.id!r}")
             seen.add(cand.id)
+            # One id is one entry everywhere: served state is keyed by (id, version), and the search splits the
+            # three types apart, so an id under two types would couple them.
+            if kinds.setdefault(cand.id, t) != t:
+                raise InputError(f"{where}: candidate {cand.id!r} is a {t} here and a {kinds[cand.id]} in "
+                                 "another window; an id names one entry type")
             parsed.append(cand)
             entries.append((cand.id, t))
         if "request" in w:
@@ -412,7 +475,9 @@ def _check_digests(d, role: str) -> dict:
         raise InputError(f"{role}: digests.instruction_sha must be 64 lowercase hex digits")
     if not isinstance(d.get("compile"), bool):
         raise InputError(f"{role}: digests.compile must be a boolean")
-    if d.get("recompiles") is not None and not _count(d.get("recompiles")):
+    if "recompiles" not in d:
+        raise InputError(f"{role}: digests.recompiles is missing (a non-negative integer, or null when unproven)")
+    if d["recompiles"] is not None and not _count(d["recompiles"]):
         raise InputError(f"{role}: digests.recompiles must be a non-negative integer or null")
     if not _count(d.get("sequences_max")):
         raise InputError(f"{role}: digests.sequences_max must be a non-negative integer")
@@ -427,9 +492,12 @@ def _check_digests(d, role: str) -> dict:
     return d
 
 
-def parse_scores(doc, role: str, windows: list[Window], dataset_name: str) -> dict:
-    """``{"digests", "scores": {window: {id: score}}, "entries": {window: [(id, type, card_hash)]},
-    "sequences": {window: n}}`` of one validated score file. Raises InputError."""
+def parse_scores(doc, role: str, windows: list[Window], dataset_name: str, log_start_ts=None) -> dict:
+    """``{"digests", "log_start_ts", "scores": {window: {id: score}}, "entries": {window: [(id, type,
+    card_hash)]}, "sequences": {window: n}}`` of one validated score file. Raises InputError.
+
+    The file's ``log_start_ts`` (the scoring run's cut-off) is required and, when ``log_start_ts`` is given, must
+    be exactly it. Library and Runbook entries carry their 64-hex ``card_hash``; procedures carry none."""
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA_SCORES:
         raise InputError(f"{role}: score file schema must be {SCHEMA_SCORES!r}")
     if doc.get("role") != role:
@@ -437,6 +505,13 @@ def parse_scores(doc, role: str, windows: list[Window], dataset_name: str) -> di
     _guard_provenance({k: doc[k] for k in PROVENANCE if k in doc}, f"{role} score file", required=("dataset",))
     if doc["dataset"] != dataset_name:
         raise InputError(f"{role}: scored dataset {doc['dataset']!r} is not {dataset_name!r}")
+    if "log_start_ts" not in doc:
+        raise InputError(f"{role}: score file has no log_start_ts provenance")
+    scored_from = check_seconds(doc["log_start_ts"], f"{role}: score file log_start_ts")
+    if log_start_ts is not None and scored_from != check_log_start(log_start_ts):
+        raise InputError(f"{role}: scored with log_start_ts {scored_from}, not this calibration's "
+                         f"{float(log_start_ts)}")
+    _refuse_w4({k: v for k, v in doc.items() if k not in ("records", *PROVENANCE)}, f"{role} score file metadata")
     digests = _check_digests(doc.get("digests"), role)
     records = doc.get("records")
     if not isinstance(records, list):
@@ -453,6 +528,7 @@ def parse_scores(doc, role: str, windows: list[Window], dataset_name: str) -> di
         if wid not in by_id:
             raise InputError(f"{where}: no such window in the dataset")
         w = by_id[wid]
+        _refuse_w4({k: v for k, v in r.items() if k != "entries"}, f"{where}: metadata")
         if r.get("input_sha") != w.input_sha:
             raise InputError(f"{where}: input_sha differs from the dataset window")
         if r.get("backend") != digests["backend"] or r.get("variant") != digests["variant"]:
@@ -471,8 +547,11 @@ def parse_scores(doc, role: str, windows: list[Window], dataset_name: str) -> di
             if not _number(e.get("score")):
                 raise InputError(f"{where}: entry {e['id']!r} has no finite score (missing decision)")
             card_hash = e.get("card_hash")
-            if card_hash is not None and not _sha(card_hash):
-                raise InputError(f"{where}: entry {e['id']!r} card_hash must be 64 lowercase hex digits")
+            if e["type"] == "procedure":
+                if card_hash is not None:
+                    raise InputError(f"{where}: procedure {e['id']!r} has a card_hash; pinned entries have no card")
+            elif not _sha(card_hash):
+                raise InputError(f"{where}: {e['type']} {e['id']!r} card_hash must be 64 lowercase hex digits")
             if e["id"] in got:
                 raise InputError(f"{where}: duplicate entry {e['id']!r}")
             got[e["id"]] = float(e["score"])
@@ -486,7 +565,8 @@ def parse_scores(doc, role: str, windows: list[Window], dataset_name: str) -> di
         raise InputError(f"{role}: no record for windows {missing[:5]} (missing decisions)")
     if digests["sequences_max"] != max(sequences.values()):
         raise InputError(f"{role}: digests.sequences_max is not the records' maximum")
-    return {"digests": digests, "scores": scores, "entries": entries, "sequences": sequences}
+    return {"digests": digests, "log_start_ts": scored_from, "scores": scores, "entries": entries,
+            "sequences": sequences}
 
 
 def check_parity(flex: dict, ref: dict) -> None:
@@ -494,6 +574,9 @@ def check_parity(flex: dict, ref: dict) -> None:
     for key in ("model", "adapter", "instruction_sha"):
         if flex["digests"][key] != ref["digests"][key]:
             raise InputError(f"{FLEX} and {REF} differ in {key}: identical inputs are required")
+    if flex["log_start_ts"] != ref["log_start_ts"]:
+        raise InputError(f"{FLEX} and {REF} were scored with different log_start_ts ({flex['log_start_ts']} and "
+                         f"{ref['log_start_ts']})")
     for wid, listed in flex["entries"].items():
         if ref["entries"][wid] != listed:
             raise InputError(f"window {wid!r}: {FLEX} and {REF} scored different entries or cards")
@@ -559,7 +642,9 @@ def prepare(windows: list[Window], scores: dict) -> list[Family]:
 def replay(family: Family, t, events=None, rooms=None, used_out=None):
     """Production delivery for thresholds ``t = (procedure_min, library_min, library_inline_min, runbook_min)``.
 
-    Returns ``(counts, bytes, delivered)``: ``counts`` holds (tp, fp, fn) per boundary over eligible pairs after
+    Returns ``(counts, bytes, delivered, over)``: ``over`` counts hooks whose bytes, or whose run's bytes so far,
+    exceed a cap once every hook's recorded exact-key bytes are added (an earlier delivery can leave a later hook's
+    exact-key bytes over the run cap). ``counts`` holds (tp, fp, fn) per boundary over eligible pairs after
     state suppression and before budget cuts (a budget miss is a miss). A score at the threshold fires. Library
     pointer counts either tier, a downgrade is a pointer success only, and the inline boundary covers
     inline-eligible Library entries with grade 3 as positive. ``events`` collects
@@ -570,7 +655,7 @@ def replay(family: Family, t, events=None, rooms=None, used_out=None):
     pm, lm, im, rm = t
     k = -1
     c = [0] * 12
-    total = 0
+    total = over = 0
     delivered = False
     for session in family.sessions:
         served: set = set()
@@ -625,9 +710,10 @@ def replay(family: Family, t, events=None, rooms=None, used_out=None):
                     events.append((hook.window, cand, score, want, got, nb))
             total += used
             run_used[hook.run] = prior + hu + used
+            over += (hu + used > HOOK_BYTES) + (prior + hu + used > RUN_BYTES)
             if used_out is not None:
                 used_out.append(used)
-    return c, total, delivered
+    return c, total, delivered, over
 
 
 def audit(windows: list[Window], scores: dict, t, events) -> dict:
@@ -705,9 +791,14 @@ def _unpack(v: int) -> list[int]:
     return [(v >> (_WIDTH * i)) & _MASK for i in range(N_FIELDS)]
 
 
+def _supported(c) -> list[int]:
+    """Per boundary, 1 when these counts hold an eligible positive pair (tp + fn > 0)."""
+    return [int(c[3 * b] + c[3 * b + 2] > 0) for b in range(4)]
+
+
 def _family_counts(family: Family, t) -> list[int]:
-    c, nb, delivered = replay(family, t)
-    return c + [nb, int(family.control and delivered)]
+    c, nb, delivered, over = replay(family, t)
+    return c + [nb, int(family.control and delivered), over] + _supported(c)
 
 
 def tabulate_brute(families: list[Family], grid=GRID):
@@ -832,8 +923,8 @@ def _add_joint(cells: list, n: int, family: Family, cuts, grid, value) -> None:
 
 
 def run_cap_slack(family: Family) -> bool:
-    """True when no run has more than four hooks: four full hooks are 8,000 bytes, so the run cap never binds and
-    each hook starts with its own 2,000 bytes less exact-key bytes."""
+    """True when no run has more than four hooks: four full hooks are 8,000 bytes, so the run cap never binds (and
+    no run can go over it) and each hook starts with its own 2,000 bytes less exact-key bytes."""
     for session in family.sessions:
         runs: dict = {}
         for hook in session:
@@ -903,7 +994,7 @@ def _add_split(cells: list, n: int, part: Family, cuts, grid) -> None:
     procs = []
     for a, _ in cuts[0]:
         used: list = []
-        c, nb, _ = replay(ppart, (grid[a], inf, inf, inf), used_out=used)
+        c, nb, _, _ = replay(ppart, (grid[a], inf, inf, inf), used_out=used)
         procs.append((_pack(c[0:3]) + _pack([nb], BYTES_F), tuple(r - u for r, u in zip(base_room, used))))
     nk = len(cuts[1]) * len(cuts[2]) * len(cuts[3])
     table = [0] * (len(cuts[0]) * nk)
@@ -918,7 +1009,7 @@ def _add_split(cells: list, n: int, part: Family, cuts, grid) -> None:
                     eff = tuple(r if r < q else q for r, q in zip(rho, need))
                     v = memo.get(eff)
                     if v is None:
-                        c, nb, _ = replay(kpart, t, rooms=eff)
+                        c, nb, _, _ = replay(kpart, t, rooms=eff)
                         v = memo[eff] = _pack(c[3:12], 3) + _pack([nb], BYTES_F)
                     table[ip * nk + k] = pv + v
                 k += 1
@@ -926,8 +1017,8 @@ def _add_split(cells: list, n: int, part: Family, cuts, grid) -> None:
 
 
 def _counts_value(result) -> int:
-    c, nb, _ = result
-    return _pack(c) + _pack([nb], BYTES_F)
+    c, nb, _, over = result
+    return _pack(c) + _pack([nb, 0, over], BYTES_F)
 
 
 def _control_value(result) -> int:
@@ -943,6 +1034,67 @@ def _prefix4(cells: list, n: int) -> None:
                 cells[i] += cells[i - stride]
 
 
+def _positive(x) -> tuple:
+    """Boundaries at which one flattened candidate is a positive pair."""
+    kind, pos, ie, p3 = x[1], x[7], x[8], x[9]
+    out = ((0, 1, 3)[kind],) if pos else ()
+    return out + (2,) if ie and p3 else out
+
+
+def support_split(family: Family) -> tuple:
+    """``(static, dynamic)`` boundary sets of a family's eligible support.
+
+    The first occurrence of an entry in an epoch is always eligible (nothing served it before), so a positive
+    first occurrence supports its boundary at every tuple (static). A boundary positive only at later occurrences
+    is supported exactly when an earlier occurrence was not delivered, which depends on the tuple (dynamic)."""
+    static, later = set(), set()
+    for session in family.sessions:
+        epoch, seen = _NO_EPOCH, set()
+        for hook in session:
+            if hook.epoch != epoch:
+                epoch, seen = hook.epoch, set()
+            for x in hook.fast:
+                (later if x[2] in seen else static).update(_positive(x))
+                seen.add(x[2])
+    return static, later - static
+
+
+def _add_support(cells: list, proc: list, lib: list, rb: list, n: int, family: Family, grid) -> None:
+    """Add one family's eligible-support indicators (``SUPPORT_F`` fields).
+
+    Static boundaries add 1 everywhere. Dynamic ones depend only on the components holding their positives; when
+    those are budget-free each type replays alone (ids never span types), otherwise they replay jointly."""
+    inf = math.inf
+    static, dynamic = support_split(family)
+    if static:
+        cells[0] += _pack([int(b in static) for b in range(4)], SUPPORT_F)
+    if not dynamic:
+        return
+    parts = [p for p in components(family)
+             if any(set(_positive(x)) & dynamic for session in p.sessions for h in session for x in h.fast)]
+    merged = Family(family.id, tuple(p.sessions[0] for p in parts), False)
+    cuts = [_intervals(lv, n) for lv in _axis_levels(merged, grid)]
+
+    def bits(c) -> int:
+        return _pack([int(b in dynamic and c[3 * b] + c[3 * b + 2] > 0) for b in range(4)], SUPPORT_F)
+    if not all(budget_free(p) for p in parts):
+        _add_joint(cells, n, merged, cuts, grid, lambda r: bits(r[0]))
+        return
+    for b, axis, table, t in ((0, 0, proc, lambda v: (v, inf, inf, inf)), (3, 3, rb, lambda v: (inf, inf, inf, v))):
+        if b in dynamic:
+            for a, z in cuts[axis]:
+                v = bits(replay(merged, t(grid[a]))[0])
+                for j in range(a, z):
+                    table[j] += v
+    if dynamic & {1, 2}:
+        for a, z in cuts[1]:
+            for a2, z2 in cuts[2]:
+                v = bits(replay(merged, (inf, grid[a], grid[a2], inf))[0])
+                for jl in range(a, z):
+                    for ji in range(a2, z2):
+                        lib[jl * n + ji] += v
+
+
 def _accumulate(families: list[Family], grid) -> tuple:
     """Difference cells, procedure, Library and Runbook tables of these families (see ``tabulate``)."""
     n = len(grid)
@@ -952,6 +1104,7 @@ def _accumulate(families: list[Family], grid) -> tuple:
     lib = [0] * (n * n)
     one = _pack([1], CONTROL_F)
     for f in families:
+        _add_support(cells, proc, lib, rb, n, f, grid)
         if f.control:
             levels = _axis_levels(f, grid)
             if single_fit(f):  # fails unless nothing fires; with library below inline, pointer covers inline
@@ -971,19 +1124,19 @@ def _accumulate(families: list[Family], grid) -> tuple:
                 else:
                     _add_joint(cells, n, part, cuts, grid, _counts_value)
                 continue
-            for a, b in cuts[0]:
-                c, nb, _ = replay(part, (grid[a], inf, inf, inf))
+            for a, b in cuts[0]:  # budget-free: no byte violation is possible
+                c, nb, _, _ = replay(part, (grid[a], inf, inf, inf))
                 v = _pack(c[0:3]) + _pack([nb], BYTES_F)
                 for j in range(a, b):
                     proc[j] += v
             for a, b in cuts[3]:
-                c, nb, _ = replay(part, (inf, inf, inf, grid[a]))
+                c, nb, _, _ = replay(part, (inf, inf, inf, grid[a]))
                 v = _pack(c[9:12], 9) + _pack([nb], BYTES_F)
                 for j in range(a, b):
                     rb[j] += v
             for a, b in cuts[1]:
                 for a2, b2 in cuts[2]:
-                    c, nb, _ = replay(part, (inf, grid[a], grid[a2], inf))
+                    c, nb, _, _ = replay(part, (inf, grid[a], grid[a2], inf))
                     v = _pack(c[3:9], 3) + _pack([nb], BYTES_F)
                     for jl in range(a, b):
                         for ji in range(a2, b2):
@@ -1004,8 +1157,10 @@ def tabulate(families: list[Family], grid=GRID, workers: int = 1):
     covers every tuple in it. Families split into independent ``components``. A budget-free component is one
     replay per type (procedure, Library pointer x inline, Runbook) and per interval. A component whose run cap
     cannot bind is split at the procedure-first order (``_add_split``); any other is replayed jointly per 4D box.
-    A control family fails exactly when anything fires if ``single_fit`` holds (one corner of the difference
-    array), otherwise per family box. Counters for the 14 fields travel packed in one integer per cell.
+    Byte violations need a binding run cap, so only joint components count them. A control family fails exactly
+    when anything fires if ``single_fit`` holds (one corner of the difference array), otherwise per family box.
+    Eligible support is per family (``_add_support``). Counters for the ``N_FIELDS`` fields travel packed in one
+    integer per cell.
     ``workers > 1`` spreads families over processes; the integer sums are identical."""
     n = len(grid)
     if workers > 1 and len(families) > 1:
@@ -1075,6 +1230,14 @@ def max_control_failures(n: int) -> int:
     return k
 
 
+def _min_controls() -> int:
+    """The fewest control families whose CP95 bound with zero failures is <= 5% (59)."""
+    n = 1
+    while max_control_failures(n) < 0:
+        n += 1
+    return n
+
+
 def _ratio(num: int, den: int):
     return None if den == 0 else num / den
 
@@ -1088,13 +1251,30 @@ def boundary_metrics(counts) -> dict:
     return out
 
 
-def _release_ok(counts) -> bool:
+def tuple_failures(counts, kmax: int, profile: str):
+    """Why a tuple's calibration counters are infeasible, lazily, one message per failed gate.
+
+    The one feasibility rule: the search uses it on its tabulated counters and the exact re-check on the exact
+    replay. Control failures within the CP95 <= 5% allowance ``kmax``, no byte violation and, in the release
+    profile, every boundary's defined precision and recall minima and ``RELEASE_MIN_FAMILIES`` families with an
+    eligible positive pair."""
+    if kmax < 0:
+        yield f"too few control families for a CP95 bound <= {CP_MAX} (at least {_min_controls()} needed)"
+    elif counts[CONTROL_F] > kmax:
+        yield f"{counts[CONTROL_F]} failed control families, CP95 <= {CP_MAX} allows {kmax}"
+    if counts[VIOLATION_F]:
+        yield f"{counts[VIOLATION_F]} byte violations"
+    if profile != "release":
+        return
     for i, b in enumerate(BOUNDARIES):
         tp, fp, fn = counts[3 * i: 3 * i + 3]
         pmin, rmin = RELEASE_MINIMA[b]
-        if tp + fp == 0 or tp + fn == 0 or Fraction(tp, tp + fp) < pmin or Fraction(tp, tp + fn) < rmin:
-            return False
-    return True
+        if tp + fp == 0 or tp + fn == 0:
+            yield f"{b}: undefined ratio (tp {tp}, fp {fp}, fn {fn})"
+        elif tp * pmin.denominator < pmin.numerator * (tp + fp) or tp * rmin.denominator < rmin.numerator * (tp + fn):
+            yield f"{b}: precision {tp}/{tp + fp} or recall {tp}/{tp + fn} below {float(pmin)} / {float(rmin)}"
+        if counts[SUPPORT_F + i] < RELEASE_MIN_FAMILIES:
+            yield f"{b}: {counts[SUPPORT_F + i]} eligible positive families < {RELEASE_MIN_FAMILIES}"
 
 
 def _f1_sum(counts) -> Fraction:
@@ -1109,14 +1289,13 @@ def _f1_sum(counts) -> Fraction:
 def choose(table, n_controls: int, profile: str):
     """The best feasible tuple: ``(indices, counts, feasible)``, indices None when nothing is feasible.
 
-    Feasible: control CP95 <= 5% (controls required) and, in the release profile, every boundary's precision and
-    recall minima with no undefined ratio. Maximizes the mean of the four F1s (an undefined F1, possible only in
-    the pilot profile, counts 0); ties go to fewer failed control families, fewer delivered bytes, then the
-    lexicographically largest (procedure, library, library inline, runbook) tuple."""
+    Feasible means ``tuple_failures`` yields nothing. Maximizes the mean of the four F1s (an undefined F1,
+    possible only in the pilot profile, counts 0); ties go to fewer failed control families, fewer delivered
+    bytes, then the lexicographically largest (procedure, library, library inline, runbook) tuple."""
     kmax = max_control_failures(n_controls)
     best, feasible = None, 0
     for idx, counts in table:
-        if counts[CONTROL_F] > kmax or (profile == "release" and not _release_ok(counts)):
+        if next(tuple_failures(counts, kmax, profile), None) is not None:
             continue
         feasible += 1
         key = (_f1_sum(counts), -counts[CONTROL_F], -counts[BYTES_F], idx)
@@ -1128,11 +1307,14 @@ def choose(table, n_controls: int, profile: str):
 # ---- verification -----------------------------------------------------------------------------------------
 
 def _boundaries_of(cand: Candidate, t):
+    """The boundaries a candidate is judged at: the inline boundary covers inline-eligible Library entries only."""
     pm, lm, im, rm = t
     if cand.kind == PROCEDURE:
         return (("procedure", pm),)
     if cand.kind == RUNBOOK:
         return (("runbook", rm),)
+    if cand.inline_bytes is None:
+        return (("library_pointer", lm),)
     return (("library_pointer", lm), ("library_inline", im))
 
 
@@ -1147,6 +1329,17 @@ def flips(windows: list[Window], flex: dict, ref: dict, t) -> dict:
                 out[b]["flips"] += (fs[cand.id] >= thr) != (rs[cand.id] >= thr)
     for v in out.values():
         v["rate"] = _ratio(v["flips"], v["pairs"])
+    return out
+
+
+def flip_failures(where: str, result: dict) -> list[str]:
+    """The flip gate on one half: every boundary needs pairs, and at most 1% of them may flip."""
+    out = []
+    for b, v in result.items():
+        if v["pairs"] == 0:
+            out.append(f"{where} {b}: no pairs, flip rate undefined")
+        elif Fraction(v["flips"], v["pairs"]) > MAX_FLIP_RATE:
+            out.append(f"{where} {b}: {v['flips']}/{v['pairs']} fire flips > 1%")
     return out
 
 
@@ -1184,25 +1377,40 @@ def _per_procedure(events) -> dict:
     return dict(sorted(out.items()))
 
 
+def eligible_support(windows: list[Window], events) -> dict:
+    """Distinct families with an eligible positive pair per boundary, from the replay's eligible events (after
+    full-read, blocked-key and once-per-epoch suppression)."""
+    family = {w.id: w.family for w in windows}
+    out = {b: set() for b in BOUNDARIES}
+    for wid, cand, *_ in events:
+        if cand.grade >= 2:
+            out[("procedure", "library_pointer", "runbook")[cand.kind]].add(family[wid])
+        if cand.kind == LIBRARY and cand.inline_bytes is not None and cand.grade == 3:
+            out["library_inline"].add(family[wid])
+    return {b: len(v) for b, v in out.items()}
+
+
 def _evaluate(windows, families, scores, t) -> dict:
-    """Delivery metrics, controls and audit of one scorer's replay at the frozen tuple."""
+    """Delivery metrics, controls, eligible support and audit of one scorer's exact replay at a tuple.
+
+    ``counters`` are the same ``FIELDS`` the search tabulates, here from one full replay per family."""
     events: list = []
     counts = [0] * N_FIELDS
-    failed = 0
     for f in families:
-        c, nb, delivered = replay(f, t, events)
-        for i, x in enumerate(c):
+        c, nb, delivered, over = replay(f, t, events)
+        for i, x in enumerate(c + [nb, int(f.control and delivered), over] + _supported(c)):
             counts[i] += x
-        counts[BYTES_F] += nb
-        failed += f.control and delivered
     n = sum(f.control for f in families)
+    failed = counts[CONTROL_F]
     return {"metrics": boundary_metrics(counts), "delivered_bytes": counts[BYTES_F],
             "controls": {"families": n, "failed": failed, "cp95_upper": cp_upper(failed, n) if n else None},
+            "eligible_support": eligible_support(windows, events), "counters": dict(zip(FIELDS, counts)),
             "violations": audit(windows, scores, t, events), "per_procedure": _per_procedure(events)}
 
 
 def positive_families(windows: list[Window]) -> dict:
-    """Distinct families with an input-eligible positive pair at each boundary, and control families."""
+    """Distinct families with an input-eligible positive pair at each boundary, and control families. Before
+    delivery suppression, so an upper bound of the eligible support at any tuple."""
     out = {b: set() for b in BOUNDARIES}
     fams = prepare(windows, {w.id: {c.id: 0.0 for c in w.candidates} for w in windows})
     for f in fams:
@@ -1219,13 +1427,31 @@ def positive_families(windows: list[Window]) -> dict:
 
 
 def _check_policy_id(policy_id, profile: str) -> None:
-    if not _text(policy_id):
-        raise InputError("policy_id must be a non-empty name")
-    tagged = re.search(r"pilot", policy_id, re.IGNORECASE) is not None
+    """A pilot policy_id carries ``pilot`` as an ASCII-delimited token (``flex-pilot-1``); a release one never
+    does. ``copilot`` and the dotless ``p\u0131lot`` are not the token."""
+    if not _text(policy_id) or policy_id != policy_id.strip():
+        raise InputError("policy_id must be a non-empty name without surrounding whitespace")
+    tagged = _PILOT.search(policy_id) is not None
     if profile == "pilot" and not tagged:
-        raise InputError("a pilot policy_id must contain 'pilot', so the block never passes for a release")
+        raise InputError("a pilot policy_id must contain the token 'pilot' (delimited by -, _ or .), so the block "
+                         "never passes for a release")
     if profile == "release" and tagged:
-        raise InputError("a release policy_id must not contain 'pilot'")
+        raise InputError("a release policy_id must not contain the token 'pilot'")
+
+
+def _agreement(fast, exact: dict) -> list[str]:
+    """Counters on which the search's tabulation and the exact replay disagree; also the exact replay against its
+    own events (eligible support) and its independent audit (byte violations)."""
+    out = [f"{name} {a} != {exact['counters'][name]}" for name, a in zip(FIELDS, fast)
+           if a != exact["counters"][name]]
+    for i, b in enumerate(BOUNDARIES):
+        if exact["counters"][FIELDS[SUPPORT_F + i]] != exact["eligible_support"][b]:
+            out.append(f"{b} eligible families: counters {exact['counters'][FIELDS[SUPPORT_F + i]]} != events "
+                       f"{exact['eligible_support'][b]}")
+    if exact["counters"]["byte_violations"] != exact["violations"]["byte"]:
+        out.append(f"byte violations: replay {exact['counters']['byte_violations']} != audit "
+                   f"{exact['violations']['byte']}")
+    return out
 
 
 def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id: str,
@@ -1234,14 +1460,18 @@ def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id:
     """The full audit report; ``report["policy"]`` is the ``knowledge.json`` block only when every gate passes.
 
     Raises InputError when the inputs cannot be used. ``grid`` exists for tests; the contract grid is the
-    default and the only one the CLI uses. ``workers`` only spreads the search over processes."""
+    default and the only one the CLI uses. ``workers`` only spreads the search over processes.
+
+    The chosen tuple is replayed exactly on the calibration half and must reproduce every counter of the search
+    and pass the same feasibility rule there; both halves then pass the flip gate, and the verification half the
+    delivery gates."""
     if gate_profile not in PROFILES:
         raise InputError(f"gate profile must be one of {PROFILES}")
     _check_policy_id(policy_id, gate_profile)
     windows = parse_dataset(dataset, log_start_ts, assign=assign)
     name = dataset["dataset"]
-    flex = parse_scores(flex_doc, FLEX, windows, name)
-    ref = parse_scores(ref_doc, REF, windows, name)
+    flex = parse_scores(flex_doc, FLEX, windows, name, log_start_ts)
+    ref = parse_scores(ref_doc, REF, windows, name, log_start_ts)
     check_parity(flex, ref)
     halves = {h: [w for w in windows if w.half == h] for h in HALVES}
     fam = {h: {w.family for w in ws} for h, ws in halves.items()}
@@ -1261,7 +1491,7 @@ def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id:
         if support[h]["controls"] == 0:
             failures.append(f"{h}: no all-negative control families")
         if profile_release:
-            for b in BOUNDARIES:
+            for b in BOUNDARIES:  # input support bounds eligible support from above
                 if support[h][b] < RELEASE_MIN_FAMILIES:
                     failures.append(f"{h} {b}: {support[h][b]} positive families < {RELEASE_MIN_FAMILIES}")
             if support[h]["controls"] < RELEASE_MIN_FAMILIES:
@@ -1275,8 +1505,8 @@ def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id:
             failures.append(f"{role}: {len(bad)} windows not scored in exactly one sequence ({bad[:3]})")
 
     cal_fams = prepare(halves["calibration"], flex["scores"])
-    idx, cal_counts, feasible = choose(tabulate(cal_fams, grid, workers), sum(f.control for f in cal_fams),
-                                       gate_profile)
+    n_controls = sum(f.control for f in cal_fams)
+    idx, cal_counts, feasible = choose(tabulate(cal_fams, grid, workers), n_controls, gate_profile)
     report = {
         "schema": SCHEMA_REPORT, "gate_profile": gate_profile, "passed": False, "release_gate_passed": False,
         "failures": failures,
@@ -1294,7 +1524,10 @@ def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id:
     t = tuple(grid[j] for j in idx)
     report["chosen"] = dict(zip(POLICY_KEYS[4:], t))
     cal = _evaluate(halves["calibration"], cal_fams, flex["scores"], t)
-    cal["objective_mean_f1"] = float(_f1_sum(cal_counts) / 4)
+    exact = list(cal["counters"].values())
+    cal["objective_mean_f1"] = float(_f1_sum(exact) / 4)
+    cal["flips"] = flips(halves["calibration"], flex["scores"], ref["scores"], t)
+    cal["drift"] = drift(halves["calibration"], flex["scores"], ref["scores"])
     report["calibration"] = cal
     ver = {role: _evaluate(halves["verification"], prepare(halves["verification"], doc["scores"]), doc["scores"], t)
            for role, doc in ((FLEX, flex), (REF, ref))}
@@ -1302,11 +1535,15 @@ def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id:
     ver["drift"] = drift(halves["verification"], flex["scores"], ref["scores"])
     report["verification"] = ver
 
-    for b, v in ver["flips"].items():
-        if v["pairs"] == 0:
-            failures.append(f"verification {b}: no pairs, flip rate undefined")
-        elif Fraction(v["flips"], v["pairs"]) > MAX_FLIP_RATE:
-            failures.append(f"verification {b}: {v['flips']}/{v['pairs']} fire flips > 1%")
+    # The exact re-check: the search's counters must be the exact replay's, and the exact replay must pass the
+    # same feasibility rule. Either failing means the search cannot be trusted, so no policy.
+    disagree = _agreement(cal_counts, cal)
+    if disagree:
+        failures.append(f"calibration: fast search and exact replay disagree ({'; '.join(disagree)})")
+    kmax = max_control_failures(n_controls)
+    failures.extend(f"calibration: {msg}" for msg in tuple_failures(exact, kmax, gate_profile))
+    for where, res in (("calibration", cal), ("verification", ver)):
+        failures.extend(flip_failures(where, res["flips"]))
     for where, res in (("calibration", cal), (f"verification {FLEX}", ver[FLEX]), (f"verification {REF}", ver[REF])):
         if any(res["violations"].values()):
             failures.append(f"{where}: violations {res['violations']}")
@@ -1323,6 +1560,9 @@ def calibrate_and_verify(dataset, flex_doc, ref_doc, *, log_start_ts, policy_id:
             elif Fraction(m["tp"], m["tp"] + m["fp"]) < pmin or Fraction(m["tp"], m["tp"] + m["fn"]) < rmin:
                 failures.append(f"verification {b}: precision {m['precision']:.4f} / recall {m['recall']:.4f} "
                                 f"below {float(pmin)} / {float(rmin)}")
+            k = ver[FLEX]["eligible_support"][b]
+            if k < RELEASE_MIN_FAMILIES:
+                failures.append(f"verification {b}: {k} eligible positive families < {RELEASE_MIN_FAMILIES}")
     if failures:
         return report
     policy = {"policy_id": policy_id, "adapter": flex["digests"]["variant"], "backend": flex["digests"]["backend"],
@@ -1350,69 +1590,93 @@ def _meta(meta, role: str) -> dict:
     return dict(meta)
 
 
-def score_pair(flex_scorer, ref_scorer, dataset, *, log_start_ts, flex_meta: dict, ref_meta: dict,
-               torch_module=_DEFAULT) -> dict:
-    """``{FLEX: score file, REF: score file}`` for identical live windows and V2 card requests.
-
-    Provenance and freshness are checked before any scoring. Each window runs ``routing.plan`` and
-    ``scorer.score`` exactly as ``/score`` does; every entry must be admitted and scored in one sequence. A
-    compiled scorer runs inside ``torch.compiler.set_stance("fail_on_recompile")``, so ``recompiles: 0`` is
-    recorded only when the whole run completed under it; without ``set_stance`` it is null and calibration
-    fails. Scorers must already be warm."""
-    from . import routing, service, window as W
-    if torch_module is _DEFAULT:
-        from .qwen import torch as torch_module
-    windows = parse_dataset(dataset, log_start_ts, require_halves=False)
+def _pair_metas(flex_meta, ref_meta) -> dict:
     metas = {FLEX: _meta(flex_meta, FLEX), REF: _meta(ref_meta, REF)}
     for key in ("model", "adapter"):
         if metas[FLEX][key] != metas[REF][key]:
             raise CalibrationError(f"{FLEX} and {REF} differ in {key}")
-    instructions = {getattr(s, "instruction", None) for s in (flex_scorer, ref_scorer)}
-    if len(instructions) != 1 or not isinstance(next(iter(instructions)), str):
-        raise CalibrationError("both scorers need the same text instruction")
-    sha = instruction_sha(next(iter(instructions)))
+    return metas
+
+
+def _requests(dataset, windows: list[Window]) -> list:
+    """``(window, entries, window text)`` per window, built as ``/score`` builds them. Any request that cannot be
+    scored (rejected, not a V2 card request, no user message) is a CalibrationError, before any model loads."""
+    from . import routing, service, window as W
     raw = {w["window_id"]: w for w in dataset["windows"]}
-    requests = []
+    out = []
     for w in windows:
         req = raw[w.id].get("request")
         if req is None:
             raise CalibrationError(f"window {w.id!r}: no request to score")
         try:
             parsed = service.parse_request(json.dumps(req).encode())
+            if not routing.carries_card(parsed["entries"]):
+                raise CalibrationError(f"window {w.id!r}: not a V2 card request")
+            m = parsed["moment"]
+            text = W.window(parsed["items"], m.get("kind") or "user_message", m.get("call"), m.get("output"))
         except routing.Rejected as exc:
             raise CalibrationError(f"window {w.id!r}: request rejected {exc.body}") from exc
-        except ValueError as exc:
-            raise CalibrationError(f"window {w.id!r}: {exc}") from exc
-        if not routing.carries_card(parsed["entries"]):
-            raise CalibrationError(f"window {w.id!r}: not a V2 card request")
-        m = parsed["moment"]
-        text = W.window(parsed["items"], m.get("kind") or "user_message", m.get("call"), m.get("output"))
-        requests.append((w, parsed["entries"], text))
-    out = {}
-    for role, scorer in ((FLEX, flex_scorer), (REF, ref_scorer)):
-        meta = metas[role]
-        stance = None
-        compiler = getattr(torch_module, "compiler", None)
-        if meta["compile"] and callable(getattr(compiler, "set_stance", None)):
-            stance = compiler.set_stance("fail_on_recompile")
-        records = []
-        try:
-            if stance is not None:
-                with stance:
-                    records = [_score_window(scorer, role, meta, sha, *r, routing) for r in requests]
-            else:
-                records = [_score_window(scorer, role, meta, sha, *r, routing) for r in requests]
-        except CalibrationError:
-            raise
-        except Exception as exc:  # a recompile under fail_on_recompile lands here
-            raise CalibrationError(f"{role}: scoring failed ({type(exc).__name__}: {exc})") from exc
-        recompiles = 0 if (stance is not None or not meta["compile"]) else None
-        digests = {**meta, "backend": meta["attention"], "instruction_sha": sha, "recompiles": recompiles,
-                   "stance": "fail_on_recompile" if stance is not None else None,
-                   "sequences_max": max((r["sequences"] for r in records), default=0)}
-        out[role] = {"schema": SCHEMA_SCORES, "role": role, "dataset": dataset["dataset"],
-                     "log_start_ts": float(log_start_ts), "digests": digests, "records": records}
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:  # window.NoMessage is a ValueError
+            raise CalibrationError(f"window {w.id!r}: {type(exc).__name__}: {exc}") from exc
+        out.append((w, parsed["entries"], text))
     return out
+
+
+def _stance(torch_module, meta: dict, role: str):
+    """``torch.compiler.set_stance`` for a compiled run, None for an eager one. Checked before any warm-up or
+    scoring: without it a compiled run cannot prove zero recompiles, so it never starts."""
+    if not meta["compile"]:
+        return None
+    set_stance = getattr(getattr(torch_module, "compiler", None), "set_stance", None)
+    if not callable(set_stance):
+        raise CalibrationError(f"{role}: torch.compiler.set_stance is unavailable, so a compiled run cannot prove "
+                               "zero recompiles; nothing was scored")
+    return set_stance
+
+
+def _score_file(scorer, role: str, meta: dict, sha: str, requests: list, set_stance, dataset_name: str,
+                log_start_ts) -> dict:
+    """One role's score file: every window scored, under ``fail_on_recompile`` when compiled."""
+    from . import routing
+    try:
+        if set_stance is not None:
+            with set_stance("fail_on_recompile"):
+                records = [_score_window(scorer, role, meta, sha, *r, routing) for r in requests]
+        else:
+            records = [_score_window(scorer, role, meta, sha, *r, routing) for r in requests]
+    except CalibrationError:
+        raise
+    except Exception as exc:  # a recompile under fail_on_recompile, or the stance itself failing, lands here
+        raise CalibrationError(f"{role}: scoring failed ({type(exc).__name__}: {exc})") from exc
+    digests = {**meta, "backend": meta["attention"], "instruction_sha": sha, "recompiles": 0,
+               "stance": "fail_on_recompile" if set_stance is not None else None,
+               "sequences_max": max((r["sequences"] for r in records), default=0)}
+    return {"schema": SCHEMA_SCORES, "role": role, "dataset": dataset_name, "log_start_ts": float(log_start_ts),
+            "digests": digests, "records": records}
+
+
+def score_pair(flex_scorer, ref_scorer, dataset, *, log_start_ts, flex_meta: dict, ref_meta: dict,
+               torch_module=_DEFAULT) -> dict:
+    """``{FLEX: score file, REF: score file}`` for identical live windows and V2 card requests.
+
+    Provenance, freshness, every request and the compiled run's ``set_stance`` are checked before any scoring.
+    Each window runs ``routing.plan`` and ``scorer.score`` exactly as ``/score`` does; every entry must be
+    admitted and scored in one sequence. A compiled scorer runs inside
+    ``torch.compiler.set_stance("fail_on_recompile")``, so ``recompiles: 0`` means the whole run completed under
+    it. Scorers must already be warm."""
+    if torch_module is _DEFAULT:
+        from .qwen import torch as torch_module
+    windows = parse_dataset(dataset, log_start_ts, require_halves=False)
+    metas = _pair_metas(flex_meta, ref_meta)
+    instructions = {getattr(s, "instruction", None) for s in (flex_scorer, ref_scorer)}
+    if len(instructions) != 1 or not isinstance(next(iter(instructions)), str):
+        raise CalibrationError("both scorers need the same text instruction")
+    sha = instruction_sha(next(iter(instructions)))
+    requests = _requests(dataset, windows)
+    stances = {role: _stance(torch_module, metas[role], role) for role in ROLES}
+    return {role: _score_file(scorer, role, metas[role], sha, requests, stances[role], dataset["dataset"],
+                              log_start_ts)
+            for role, scorer in ((FLEX, flex_scorer), (REF, ref_scorer))}
 
 
 def _score_window(scorer, role, meta, sha, w: Window, entries, text, routing) -> dict:
@@ -1424,8 +1688,13 @@ def _score_window(scorer, role, meta, sha, w: Window, entries, text, routing) ->
         missing = [entries[i]["id"] for i in range(len(entries)) if i not in set(plan.selected)]
         raise CalibrationError(f"{role} window {w.id!r}: entries not admitted {missing[:5]} (missing decisions)")
     scores, info = scorer.score(text, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
-    if info.get("sequences") != 1:
-        raise CalibrationError(f"{role} window {w.id!r}: scored in {info.get('sequences')!r} sequences, not 1")
+    scores = list(scores)
+    if len(scores) != len(plan.selected):
+        raise CalibrationError(f"{role} window {w.id!r}: {len(scores)} scores for {len(plan.selected)} entries "
+                               "(missing decisions)")
+    seq = info.get("sequences")
+    if isinstance(seq, bool) or seq != 1:
+        raise CalibrationError(f"{role} window {w.id!r}: scored in {seq!r} sequences, not 1")
     hashes = {c.index: c.card_hash for c in plan.cards}
     listed = []
     for i, s in zip(plan.selected, scores):
@@ -1436,44 +1705,88 @@ def _score_window(scorer, role, meta, sha, w: Window, entries, text, routing) ->
         listed.append({"id": e["id"], "type": "procedure" if e.get("pinned") else e["card"]["type"], "score": s,
                        "card_hash": hashes.get(i)})
     return {"window_id": w.id, "input_sha": w.input_sha, "backend": meta["attention"], "variant": meta["variant"],
-            "instruction_sha": sha, "sequences": info["sequences"], "pack_tokens": plan.pack_tokens,
+            "instruction_sha": sha, "sequences": 1, "pack_tokens": plan.pack_tokens,
             "window_tokens": info.get("window_tokens"), "entries": listed}
 
 
-def score_pair_from_config(config_path, flex_id: str, ref_id: str, dataset, log_start_ts) -> dict:
-    """Load both variants of a ``service.json`` on this GPU host, warm them as ``serve`` does, then ``score_pair``."""
+def _release(torch_module) -> None:
+    """Free a released scorer's GPU memory before the next model loads."""
+    import gc
+    gc.collect()
+    cuda = getattr(torch_module, "cuda", None)
+    if cuda is not None and callable(getattr(cuda, "is_available", None)) and cuda.is_available():
+        cuda.empty_cache()
+
+
+def score_pair_from_config(config_path, flex_id: str, ref_id: str, dataset, log_start_ts, *,
+                           torch_module=_DEFAULT) -> dict:
+    """Score both variants of a ``service.json`` on this GPU host, one model at a time.
+
+    Everything that can be checked without a model is checked first: the dataset, the config and both variants,
+    their digests and instruction, every request and ``set_stance`` for the compiled run. Then the flex variant is
+    loaded, warmed as ``serve`` warms it and scored; it is released (``gc.collect`` and the CUDA cache) before the
+    reference loads, so a 24 GB GPU never holds both 4B models."""
     from . import service
-    windows_ok = parse_dataset(dataset, log_start_ts, require_halves=False)  # refuse before loading any model
-    del windows_ok
-    cfg = service.load_config(Path(config_path))
-    for vid in (flex_id, ref_id):
-        if vid not in cfg["variants"]:
-            raise CalibrationError(f"unknown variant {vid!r}")
+    windows = parse_dataset(dataset, log_start_ts, require_halves=False)  # refuse before loading any model
+    try:
+        cfg = service.load_config(Path(config_path))
+        variants = {}
+        for role, vid in ((FLEX, flex_id), (REF, ref_id)):
+            if vid not in cfg["variants"]:
+                raise CalibrationError(f"unknown variant {vid!r}")
+            variants[role] = service.Variant(vid, cfg["variants"][vid])
+        specs = {role: v.spec for role, v in variants.items()}
+        metas = _pair_metas(*({"variant": vid, "model": specs[role]["model"], "adapter": specs[role].get("adapter"),
+                               "quant": specs[role].get("quant", "none"), "attention": variants[role].attention,
+                               "compile": bool(specs[role].get("compile"))}
+                              for role, vid in ((FLEX, flex_id), (REF, ref_id))))
+        instruction = specs[FLEX]["instruction"]
+    except (CalibrationError, InputError):
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
+        raise InputError(f"{config_path}: unusable service config ({type(exc).__name__}: {exc})") from exc
+    if not isinstance(instruction, str) or specs[REF].get("instruction") != instruction:
+        raise CalibrationError("both variants need the same text instruction")
+    sha = instruction_sha(instruction)
+    requests = _requests(dataset, windows)
+    if torch_module is _DEFAULT:
+        from .qwen import torch as torch_module
+    stances = {role: _stance(torch_module, metas[role], role) for role in ROLES}
     for key in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE"):
         if key in cfg:
             val = str(cfg[key])
             os.environ.setdefault(key, os.path.expanduser(val) if key == "TORCHINDUCTOR_CACHE_DIR" else val)
-    from .qwen import Scorer
-    scorers, metas = {}, {}
-    for role, vid in ((FLEX, flex_id), (REF, ref_id)):
-        variant = service.Variant(vid, cfg["variants"][vid])
-        s = variant.spec
-        metas[role] = {"variant": vid, "model": s["model"], "adapter": s.get("adapter"),
-                       "quant": s.get("quant", "none"), "attention": variant.attention,
-                       "compile": bool(s.get("compile"))}
-        _meta(metas[role], role)
-        scorer = Scorer(s["model"], s["instruction"], s.get("adapter"), s.get("quant", "none"),
-                        bool(s.get("compile")), attention=variant.attention)
-        service._warmup(scorer, variant)
-        scorers[role] = scorer
-    return score_pair(scorers[FLEX], scorers[REF], dataset, log_start_ts=log_start_ts, flex_meta=metas[FLEX],
-                      ref_meta=metas[REF])
+    from . import qwen
+    out = {}
+    for role in ROLES:
+        s, variant = specs[role], variants[role]
+        try:
+            scorer = qwen.Scorer(s["model"], s["instruction"], s.get("adapter"), s.get("quant", "none"),
+                                 bool(s.get("compile")), attention=variant.attention)
+            service._warmup(scorer, variant)
+        except Exception as exc:  # a missing model, out of memory or a warm-up recompile: nothing is written
+            raise CalibrationError(f"{role}: loading or warming {metas[role]['variant']!r} failed "
+                                   f"({type(exc).__name__}: {exc})") from exc
+        if getattr(scorer, "instruction", None) != instruction:
+            raise CalibrationError(f"{role}: the loaded scorer's instruction differs from the config")
+        out[role] = _score_file(scorer, role, metas[role], sha, requests, stances[role], dataset["dataset"],
+                                log_start_ts)
+        del scorer
+        _release(torch_module)
+    return out
 
 
 # ---- CLI --------------------------------------------------------------------------------------------------
 
 def _reject_constant(name):
     raise InputError(f"JSON constant {name} is not allowed")
+
+
+def _finite_float(text: str) -> float:
+    v = float(text)
+    if not math.isfinite(v):
+        raise InputError(f"JSON number {text[:40]} is not finite")
+    return v
 
 
 def _no_duplicates(pairs):
@@ -1486,12 +1799,12 @@ def _no_duplicates(pairs):
 
 
 def load_json(path):
-    """Strict JSON: no duplicate keys, no NaN or Infinity."""
+    """Strict JSON: no duplicate keys, no NaN, Infinity or overflowing numbers. The path is W4-checked first."""
     guard_path(path)
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates,
-                          parse_constant=_reject_constant)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                          parse_constant=_reject_constant, parse_float=_finite_float)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:  # JSONDecodeError is a ValueError
         raise InputError(f"{path}: {exc}") from exc
 
 
@@ -1512,9 +1825,14 @@ def _write_new(path, obj) -> None:
 
 
 def _refuse_existing(*paths) -> None:
-    for p in paths:
-        if p is not None and (Path(p).exists() or Path(str(p) + ".tmp").exists()):
+    """Outputs must be new and distinct, checked before any work: never overwrite, never write one file twice."""
+    given = [p for p in paths if p is not None]
+    for p in given:
+        if Path(p).exists() or Path(str(p) + ".tmp").exists():
             raise InputError(f"{p} already exists; outputs are never overwritten")
+    resolved = [Path(p).resolve() for p in given]
+    if len(set(resolved)) != len(resolved):
+        raise InputError(f"output paths collide ({', '.join(map(str, given))}); each output needs its own file")
 
 
 def main(argv=None) -> int:
@@ -1570,6 +1888,6 @@ def main(argv=None) -> int:
         if ns.out_policy is not None:
             _write_new(ns.out_policy, report["policy"])
         return 0
-    except (InputError, CalibrationError, OSError) as exc:
+    except (InputError, CalibrationError, OSError, ValueError, OverflowError) as exc:
         print(f"contextmd-calibrate {ns.cmd}: {exc}", file=sys.stderr)
         return 2

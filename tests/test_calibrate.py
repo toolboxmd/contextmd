@@ -2,6 +2,8 @@
 
 import contextlib
 import copy
+import gc
+import io
 import json
 import math
 import os
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 import zlib
 from fractions import Fraction
 from pathlib import Path
@@ -82,7 +85,8 @@ def scores_doc(role, ds, scores, sequences=None, **dig):
                                      C.canonical_sha([w["window_id"], c["id"]])} for c in w["candidates"]]})
     d["sequences_max"] = max(r["sequences"] for r in records)
     d.update({k: v for k, v in dig.items() if k == "sequences_max"})
-    return {"schema": C.SCHEMA_SCORES, "role": role, "dataset": ds["dataset"], "digests": d, "records": records}
+    return {"schema": C.SCHEMA_SCORES, "role": role, "dataset": ds["dataset"], "log_start_ts": T0, "digests": d,
+            "records": records}
 
 
 BASE = {0: -4.2, 1: -4.2, 2: 3.2, 3: 5.2}
@@ -251,11 +255,11 @@ class GuardTest(unittest.TestCase):
         self.refused(ds, "both halves")
 
     def test_contiguous_epochs_and_runs_and_run_bytes(self):
-        ws = [win(f"w{i}", "f", "calibration", [proc("a", 0)], session="s", run=r, epoch=e, seq=i,
+        ws = [win(f"h{i}", "f", "calibration", [proc("a", 0)], session="s", run=r, epoch=e, seq=i,
                   hook_bytes_used=1500) for i, (r, e) in enumerate([("r1", 0), ("r1", 0), ("r1", 1), ("r1", 1),
                                                                       ("r1", 1), ("r1", 1)])]
         self.refused(dataset(ws), "exceed 8000")
-        ws = [win(f"w{i}", "f", "calibration", [proc("a", 0)], session="s", run=f"r{i}", epoch=e, seq=i)
+        ws = [win(f"h{i}", "f", "calibration", [proc("a", 0)], session="s", run=f"r{i}", epoch=e, seq=i)
               for i, e in enumerate([0, 1, 0])]
         self.refused(dataset(ws), "recurs")
 
@@ -311,7 +315,7 @@ class ParityTest(unittest.TestCase):
         self.bad(C.FLEX, edit(lambda d: d["records"][0].update(instruction_sha="b" * 64)), "instruction_sha")
         self.bad(C.FLEX, edit(lambda d: d["records"][0]["entries"].pop()), "missing decision")
         self.bad(C.FLEX, edit(lambda d: d["records"][0]["entries"].append(
-            {"id": "extra", "type": "library", "score": 0.0})), "missing decision")
+            {"id": "extra", "type": "library", "score": 0.0, "card_hash": SHA})), "missing decision")
         self.bad(C.FLEX, edit(lambda d: d["records"][0]["entries"][2].update(type="runbook")), "type mismatch")
         for bad in (float("nan"), float("inf"), None, True, "1.0"):
             self.bad(C.FLEX, edit(lambda d: d["records"][0]["entries"][0].update(score=bad)), "finite score")
@@ -342,13 +346,13 @@ def one(cands, scores, t, **kw):
     ws = []
     for i, cs in enumerate(cands):
         extra = {k: (v[i] if isinstance(v, list) else v) for k, v in kw.items()}
-        ws.append(win(f"w{i}", "f", "calibration", cs, session="s", seq=i, **{"run": "r", **extra}))
+        ws.append(win(f"h{i}", "f", "calibration", cs, session="s", seq=i, **{"run": "r", **extra}))
     ds = dataset(ws)
-    fams = families(ds, {f"w{i}": scores[i] for i in range(len(cands))})
+    fams = families(ds, {f"h{i}": scores[i] for i in range(len(cands))})
     events = []
-    c, nb, delivered = C.replay(fams[0], t, events)
+    c, nb, delivered, _ = C.replay(fams[0], t, events)
     got = [(wid, cand.id, g) for wid, cand, _, _, g, _ in events if g]
-    violations = C.audit(C.parse_dataset(ds, T0), {f"w{i}": scores[i] for i in range(len(cands))}, t, events)
+    violations = C.audit(C.parse_dataset(ds, T0), {f"h{i}": scores[i] for i in range(len(cands))}, t, events)
     return C.boundary_metrics(c), nb, got, violations
 
 
@@ -399,15 +403,15 @@ class ReplayTest(unittest.TestCase):
         cands = [proc("a", 2, "p" * 1000), lib("l", 3, inline="i" * 1200)]
         s = {"agentsmd-a": 1.0, "library/l.md": 2.0}
         m, nb, got, v = one([cands], [s], T)
-        self.assertEqual(got, [("w0", "agentsmd-a", "text"), ("w0", "library/l.md", "downgrade")])
+        self.assertEqual(got, [("h0", "agentsmd-a", "text"), ("h0", "library/l.md", "downgrade")])
         self.assertEqual(nb, 1000 + len("Read /lib/l.md in full."))
         self.assertEqual((m["library_pointer"]["tp"], m["library_inline"]["tp"], m["library_inline"]["fn"]),
                          (1, 0, 1))
         m, nb, got, v = one([[lib("l", 3, inline="i" * 1200)]], [s], T)
-        self.assertEqual(got, [("w0", "library/l.md", "inline")])
+        self.assertEqual(got, [("h0", "library/l.md", "inline")])
         self.assertEqual((m["library_pointer"]["tp"], m["library_inline"]["tp"]), (1, 1))
         m, nb, got, v = one([[proc("a", 2, "p" * 1990), lib("l", 3, inline="i" * 1200)]], [s], T)
-        self.assertEqual(got, [("w0", "agentsmd-a", "text")])  # even the pointer does not fit: omitted
+        self.assertEqual(got, [("h0", "agentsmd-a", "text")])  # even the pointer does not fit: omitted
         self.assertEqual((m["library_pointer"]["fn"], m["library_inline"]["fn"]), (1, 1))
         self.assertEqual(v, {"byte": 0, "state": 0, "eligibility": 0})
 
@@ -425,25 +429,25 @@ class ReplayTest(unittest.TestCase):
         hooks = [[lib("l", 2, key="/target.md")]] * 3
         s = [{"library/l.md": 2.0}] * 3
         _, _, got, _ = one(hooks, s, T, reads=[[], [{"key": "/target.md", "full": False}], []])
-        self.assertEqual([g[0] for g in got], ["w0"])  # once per epoch; a partial read never suppresses
+        self.assertEqual([g[0] for g in got], ["h0"])  # once per epoch; a partial read never suppresses
         _, _, got, _ = one(hooks, s, T, reads=[[{"key": "/target.md", "full": False}], [], []])
-        self.assertEqual([g[0] for g in got], ["w0"])
+        self.assertEqual([g[0] for g in got], ["h0"])
         m, _, got, _ = one(hooks, s, T, reads=[[{"key": "/target.md", "full": True}], [], []])
         self.assertEqual((got, m["library_pointer"]["fn"]), ([], 0))  # fully read: not eligible at all
         _, _, got, _ = one(hooks, s, T, epoch=[0, 0, 1])
-        self.assertEqual([g[0] for g in got], ["w0", "w2"])  # a new epoch serves again
+        self.assertEqual([g[0] for g in got], ["h0", "h2"])  # a new epoch serves again
         _, _, got, _ = one(hooks, s, T, epoch=[0, 1, 1], reads=[[{"key": "/target.md", "full": True}], [], []])
-        self.assertEqual([g[0] for g in got], ["w1"])  # reads reset with the epoch
+        self.assertEqual([g[0] for g in got], ["h1"])  # reads reset with the epoch
         _, _, got, _ = one(hooks, s, T, blocked_keys=[["/target.md"], [], []])
-        self.assertEqual([g[0] for g in got], ["w1"])
+        self.assertEqual([g[0] for g in got], ["h1"])
         _, _, got, _ = one(hooks, s, T, run=["r0", "r1", "r2"])
-        self.assertEqual([g[0] for g in got], ["w0"])
+        self.assertEqual([g[0] for g in got], ["h0"])
 
     def test_budget_miss_leaves_the_entry_eligible_later(self):
         hooks = [[proc("a", 2, "a" * 1990), lib("l", 2)], [lib("l", 2)]]
         m, _, got, _ = one(hooks, [{"agentsmd-a": 1, "library/l.md": 1}, {"library/l.md": 1}], T,
                            run=["r0", "r1"])
-        self.assertEqual([g[:2] for g in got], [("w0", "agentsmd-a"), ("w1", "library/l.md")])
+        self.assertEqual([g[:2] for g in got], [("h0", "agentsmd-a"), ("h1", "library/l.md")])
         self.assertEqual((m["library_pointer"]["fn"], m["library_pointer"]["tp"]), (1, 1))
 
     def test_audit_catches_tampered_deliveries(self):
@@ -466,7 +470,8 @@ class ReplayTest(unittest.TestCase):
 # ---- the grid search --------------------------------------------------------------------------------------
 
 def random_families(seed, n_fams=8, grid=C.GRID):
-    """Families that exercise every search path: budget-free, split, joint, control formula and fallback."""
+    """Families that exercise every search path: budget-free, split, joint, control formula and fallback, static
+    and dynamic eligible support, and runs whose later exact-key bytes go over the run cap."""
     rng = random.Random(seed)
     windows, scores = [], {}
 
@@ -483,6 +488,8 @@ def random_families(seed, n_fams=8, grid=C.GRID):
         hooks = rng.choice((1, 2, 3, 6))
         big = rng.random() < 0.6
         runs = rng.choice(("one", "each", "pairs"))
+        heavy = rng.random() < 0.35  # later hooks' exact-key bytes can push an early delivery over 8,000
+        run_bytes = {}
         for h in range(hooks):
             wid = f"f{f}h{h}"
             cands, s = [], {}
@@ -502,10 +509,13 @@ def random_families(seed, n_fams=8, grid=C.GRID):
                 s[c["id"]] = score()
             run = {"one": "r", "each": f"r{h}", "pairs": f"r{h // 2}"}[runs]
             reads = [{"key": f"/lib/{rng.randrange(5)}.md", "full": rng.random() < 0.5}] if rng.random() < 0.3 else []
+            used = rng.choice((0, 300, 1500, 1990, 2000) if heavy and h else (0, 0, 300))
+            used = min(used, C.RUN_BYTES - run_bytes.get(run, 0))
+            run_bytes[run] = run_bytes.get(run, 0) + used
             windows.append(win(wid, f"fam{f}", "calibration", cands, session=f"s{f}", run=run,
                                epoch=0 if h < 4 else 1, seq=h, reads=reads,
                                blocked_keys=["/rb/0.md"] if rng.random() < 0.2 else [],
-                               hook_bytes_used=rng.choice((0, 0, 300))))
+                               hook_bytes_used=used))
             scores[wid] = s
     return families(dataset(windows), scores)
 
@@ -515,7 +525,10 @@ SMALL_GRIDS = ((-1.0, -0.5, 0.0, 0.5, 1.0), (-6.0, -3.0, 0.0, 3.0, 6.0), (-2.0, 
 
 class GridSearchTest(unittest.TestCase):
     def test_fast_equals_brute_force_on_small_grids(self):
-        paths = {"free": 0, "split": 0, "joint": 0, "ctl_formula": 0, "ctl_fallback": 0}
+        """Every counter, byte violations and eligible support included, at every tuple; every path is hit."""
+        paths = {"free": 0, "split": 0, "joint": 0, "ctl_formula": 0, "ctl_fallback": 0, "support_static": 0,
+                 "support_dynamic_free": 0, "support_dynamic_joint": 0, "violating_tuples": 0,
+                 "violating_and_otherwise_best": 0}
         for seed in range(12):
             for grid in SMALL_GRIDS:
                 fams = random_families(seed, grid=grid)
@@ -524,8 +537,19 @@ class GridSearchTest(unittest.TestCase):
                         paths["ctl_formula" if C.single_fit(f) else "ctl_fallback"] += 1
                     for p in C.components(f):
                         paths["free" if C.budget_free(p) else "split" if C.run_cap_slack(p) else "joint"] += 1
+                    static, dynamic = C.support_split(f)
+                    paths["support_static"] += bool(static)
+                    if dynamic:
+                        free = all(C.budget_free(p) for p in C.components(f))
+                        paths["support_dynamic_free" if free else "support_dynamic_joint"] += 1
+                brute = list(C.tabulate_brute(fams, grid))
                 with self.subTest(seed=seed, grid=grid):
-                    self.assertEqual(list(C.tabulate(fams, grid)), list(C.tabulate_brute(fams, grid)))
+                    self.assertEqual(list(C.tabulate(fams, grid)), brute)
+                violating = [c for _, c in brute if c[C.VIOLATION_F]]
+                paths["violating_tuples"] += len(violating)
+                if violating:
+                    best = max(C._f1_sum(c) for _, c in brute)
+                    paths["violating_and_otherwise_best"] += any(C._f1_sum(c) == best for c in violating)
         self.assertTrue(all(paths.values()), paths)
 
     def test_fast_equals_brute_force_on_the_contract_grid(self):
@@ -552,24 +576,25 @@ class GridSearchTest(unittest.TestCase):
         self.assertEqual(list(C.tabulate(fams, grid, workers=3)), list(C.tabulate(fams, grid)))
 
 
-def counts(*per_boundary, nbytes=0, ctl=0):
+def counts(*per_boundary, nbytes=0, ctl=0, viol=0, support=(100, 100, 100, 100)):
     out = []
     for tp, fp, fn in per_boundary:
         out += [tp, fp, fn]
-    return out + [nbytes, ctl]
+    return out + [nbytes, ctl, viol, *support]
 
 
-PERFECT = counts((10, 0, 0), (10, 0, 0), (10, 0, 0), (10, 0, 0))
+def perfect(nbytes=0, ctl=0, **kw):
+    return counts((10, 0, 0), (10, 0, 0), (10, 0, 0), (10, 0, 0), nbytes=nbytes, ctl=ctl, **kw)
 
 
 class ChooseTest(unittest.TestCase):
     def test_tie_breakers_in_order(self):
         table = [((0, 0, 1, 0), counts((5, 5, 0), (10, 0, 0), (10, 0, 0), (10, 0, 0))),
-                 ((0, 0, 2, 0), PERFECT[:12] + [500, 1]),
-                 ((0, 0, 3, 0), PERFECT[:12] + [400, 0]),
-                 ((1, 0, 3, 0), PERFECT[:12] + [300, 0]),
-                 ((2, 0, 3, 0), PERFECT[:12] + [300, 0]),
-                 ((1, 1, 3, 0), PERFECT[:12] + [300, 0])]
+                 ((0, 0, 2, 0), perfect(500, 1)),
+                 ((0, 0, 3, 0), perfect(400, 0)),
+                 ((1, 0, 3, 0), perfect(300, 0)),
+                 ((2, 0, 3, 0), perfect(300, 0)),
+                 ((1, 1, 3, 0), perfect(300, 0))]
         idx, _, feasible = C.choose(iter(table), 100, "pilot")
         self.assertEqual((idx, feasible), ((2, 0, 3, 0), 6))
         self.assertEqual(C.choose(iter(table[:3]), 100, "pilot")[0], (0, 0, 3, 0))  # fewer bytes
@@ -577,13 +602,13 @@ class ChooseTest(unittest.TestCase):
         self.assertEqual(C.choose(iter([table[1], table[2]][::-1]), 100, "pilot")[0], (0, 0, 3, 0))
 
     def test_fewer_control_failures_beat_fewer_bytes(self):
-        table = [((0, 0, 1, 0), PERFECT[:12] + [10, 1]), ((0, 0, 2, 0), PERFECT[:12] + [900, 0])]
+        table = [((0, 0, 1, 0), perfect(10, 1)), ((0, 0, 2, 0), perfect(900, 0))]
         self.assertEqual(C.choose(iter(table), 100, "pilot")[0], (0, 0, 2, 0))
 
     def test_control_feasibility(self):
-        table = [((0, 0, 1, 0), PERFECT[:12] + [0, 2])]
+        table = [((0, 0, 1, 0), perfect(0, 2))]
         self.assertEqual(C.choose(iter(table), 100, "pilot")[0], None)  # CP95 of 2/100 > 5%
-        table = [((0, 0, 1, 0), PERFECT[:12] + [0, 1])]
+        table = [((0, 0, 1, 0), perfect(0, 1))]
         self.assertEqual(C.choose(iter(table), 100, "pilot")[0], (0, 0, 1, 0))
         self.assertEqual(C.choose(iter(table), 0, "pilot")[0], None)  # no controls: fail closed
 
@@ -700,7 +725,8 @@ class CalibrateTest(unittest.TestCase):
         r = run(ds, flex, ref)
         self.assertEqual(r["verification"]["flips"]["library_inline"]["flips"], 40)
         self.assertEqual(r["verification"]["flips"]["library_pointer"]["flips"], 0)
-        self.assertIn("verification library_inline: 40/240 fire flips > 1%", r["failures"])
+        self.assertEqual(r["verification"]["flips"]["library_inline"]["pairs"], 140)  # inline-eligible only
+        self.assertIn("verification library_inline: 40/140 fire flips > 1%", r["failures"])
 
     def test_recompiles_and_sequences(self):
         ds, flex, ref = self.pilot
@@ -733,6 +759,376 @@ class CalibrateTest(unittest.TestCase):
     def test_deterministic(self):
         ds, flex, ref = self.pilot
         self.assertEqual(json.dumps(run(ds, flex, ref)), json.dumps(run(copy.deepcopy(ds), flex, ref)))
+
+
+# ---- Round-2 audit regressions (#109) -----------------------------------------------------------------------
+
+def exact_counts(windows, scores, t):
+    """Honest counters at one tuple: a full replay of every family (the brute-force reference)."""
+    acc = [0] * C.N_FIELDS
+    for f in C.prepare(windows, scores):
+        for i, x in enumerate(C._family_counts(f, t)):
+            acc[i] += x
+    return acc
+
+
+class IdentityAndRecheckTest(unittest.TestCase):
+    """Astra B1, Opus B1/B2, Neon Note 1: one id is one type, and the chosen tuple is re-checked exactly."""
+
+    def test_an_id_under_two_types_is_refused(self):
+        shared = {"id": "shared/entry.md", "version": "v1"}
+        ds = dataset([win("a0", "fa", "calibration", [{**rb("x", 2), **shared}]),
+                      win("b0", "fb", "verification", [{**lib("x", 2), **shared}])])
+        with self.assertRaisesRegex(C.InputError, "is a library here and a runbook in another window"):
+            C.parse_dataset(ds, T0)
+        ds, flex, ref = good(40, 60)
+        ds = copy.deepcopy(ds)
+        w = next(w for w in ds["windows"] if w["window_id"] == "w-ver-pos-3")
+        w["candidates"] = [c for c in w["candidates"] if c["type"] != "library"] + [
+            {**lib("q", 2), "id": "runbook/r0.md"}]  # the id of a calibration Runbook entry
+        flex, ref = copy.deepcopy(flex), copy.deepcopy(ref)
+        for m in (flex, ref):
+            m["w-ver-pos-3"] = {c["id"]: 0.0 for c in w["candidates"]}
+        with self.assertRaisesRegex(C.InputError, "an id names one entry type"):
+            run(ds, flex, ref)
+
+    def test_a_search_counter_that_disagrees_with_the_exact_replay_fails_closed(self):
+        ds, flex, ref = good(100, 100)
+        lie = perfect(0, 0)  # claims a perfect, fully supported tuple where nothing is delivered at all
+        with mock.patch.object(C, "tabulate", lambda *a, **k: iter([((24, 23, 24, 24), lie)])):
+            r = run(ds, flex, ref, profile="release")
+        self.assertFalse(r["passed"])
+        self.assertIsNone(r["policy"])
+        self.assertFalse(r["release_gate_passed"])
+        self.assertTrue(any(f.startswith("calibration: fast search and exact replay disagree") for f in r["failures"]),
+                        r["failures"])
+
+    def test_an_undefined_calibration_metric_never_emits_a_release_policy(self):
+        ds, flex, ref = good(100, 100)
+        windows = [w for w in C.parse_dataset(ds, T0) if w.half == "calibration"]
+        idx = (24, 6, 16, 6)  # procedure_min 6.0: no procedure fires, so procedure precision is undefined
+        t = tuple(C.GRID[j] for j in idx)
+        honest = exact_counts(windows, flex, t)
+        self.assertEqual(honest[0] + honest[1], 0)
+        with mock.patch.object(C, "choose", lambda *a: (idx, honest, 1)):
+            r = run(ds, flex, ref, profile="release")
+        self.assertFalse(r["passed"])
+        self.assertIsNone(r["policy"])
+        self.assertIn("calibration: procedure: undefined ratio (tp 0, fp 0, fn 100)", r["failures"])
+        self.assertFalse(any("disagree" in f for f in r["failures"]), r["failures"])
+
+
+def suppressed_inline_family(half, i):
+    """Two hooks of one epoch: hook 0 serves x as a grade-2 pointer, so hook 1's grade-3 inline x is suppressed."""
+    f = f"{half[:3]}-sup-{i}"
+    return [win(f"w-{f}-0", f, half, [proc("a", 2), lib(f"sx{i}", 2, inline="Inline body of x."), lib(f"sy{i}", 2),
+                                      rb(f"sr{i}", 2)], session=f"s-{f}", seq=0),
+            win(f"w-{f}-1", f, half, [proc("b", 0), lib(f"sx{i}", 3, inline="Inline body of x.")], session=f"s-{f}",
+                seq=1)]
+
+
+def with_suppressed(halves, n=99):
+    """good(1, 100) plus ``n`` suppressed-inline families in each of ``halves``."""
+    ds, flex, ref = good(1, 100)
+    ds = copy.deepcopy(ds)
+    flex, ref = copy.deepcopy(flex), copy.deepcopy(ref)
+    for half in halves:
+        for i in range(n):
+            for w in suppressed_inline_family(half, i):
+                ds["windows"].append(w)
+                ref[w["window_id"]] = {c["id"]: BASE[c["grade"]] + jitter(w["window_id"], c["id"])
+                                       for c in w["candidates"]}
+                flex[w["window_id"]] = {k: v + 0.001 for k, v in ref[w["window_id"]].items()}
+    return ds, flex, ref
+
+
+class EligibleSupportTest(unittest.TestCase):
+    """Astra B2: release support counts families with an eligible positive pair, on both halves."""
+
+    def test_suppressed_inline_support_fails_release_and_writes_no_policy(self):
+        ds, flex, ref = with_suppressed(C.HALVES)
+        r = run(ds, flex, ref, profile="release")
+        self.assertFalse(r["passed"])
+        self.assertIsNone(r["policy"])
+        for h in C.HALVES:  # before suppression every boundary has 100 families: the old gate passed
+            self.assertEqual({b: r["inputs"]["support"][h][b] for b in C.BOUNDARIES}, dict.fromkeys(C.BOUNDARIES, 100))
+        self.assertIn("calibration: no feasible threshold tuple", r["failures"])
+        cal = [w for w in C.parse_dataset(ds, T0) if w.half == "calibration"]
+        at = exact_counts(cal, flex, (3.0, 3.0, 5.0, 3.0))  # the tuple the old search chose
+        self.assertEqual(at[C.SUPPORT_F + 2], 1)  # one family keeps an eligible grade-3 inline pair
+        with tempfile.TemporaryDirectory() as d:
+            paths = {k: Path(d) / f"{k}.json" for k in ("dataset", "flex", "ref")}
+            docs = {"dataset": ds, "flex": scores_doc(C.FLEX, ds, flex), "ref": scores_doc(C.REF, ds, ref)}
+            for k, obj in docs.items():
+                paths[k].write_text(json.dumps(obj))
+            out = Path(d) / "policy.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = C.main(["calibrate", "--dataset", str(paths["dataset"]), "--flex", str(paths["flex"]),
+                               "--ref", str(paths["ref"]), "--log-start-ts", str(T0), "--policy-id", "flex-1",
+                               "--out-policy", str(out), "--workers", "1"])
+            self.assertEqual(code, 1)
+            self.assertFalse(out.exists())
+
+    def test_verification_support_is_eligible_support(self):
+        ds, flex, ref = with_suppressed(("verification",))
+        ds = copy.deepcopy(ds)  # calibration: a fully supported half; verification: suppressed inline support
+        extra, extra_flex, extra_ref = good(99, 0)
+        for w in extra["windows"]:
+            if w["half"] == "calibration":
+                w = copy.deepcopy(w)
+                w["window_id"] += "-b"
+                w["family_id"] += "-b"
+                w["session_id"] += "-b"
+                ds["windows"].append(w)
+                ref[w["window_id"]] = extra_ref[w["window_id"][:-2]]
+                flex[w["window_id"]] = extra_flex[w["window_id"][:-2]]
+        r = run(ds, flex, ref, profile="release")
+        self.assertEqual(r["chosen"], {"procedure_min": 3.0, "library_min": 3.0, "library_inline_min": 5.0,
+                                       "runbook_min": 3.0})
+        self.assertEqual(r["verification"][C.FLEX]["eligible_support"]["library_inline"], 1)
+        self.assertEqual(r["inputs"]["support"]["verification"]["library_inline"], 100)
+        self.assertIn("verification library_inline: 1 eligible positive families < 100", r["failures"])
+        self.assertFalse(r["passed"])
+        self.assertIsNone(r["policy"])
+
+    def test_support_split(self):
+        ds = dataset(suppressed_inline_family("calibration", 0))
+        s = {w["window_id"]: {c["id"]: 1.0 for c in w["candidates"]} for w in ds["windows"]}
+        (fam,) = families(ds, s)
+        self.assertEqual(C.support_split(fam), ({0, 1, 3}, {2}))
+
+
+class ViolationFeasibilityTest(unittest.TestCase):
+    """Astra B3: a tuple whose earlier delivery leaves later exact-key bytes over the run cap is infeasible, and
+    the search goes on to the best feasible tuple."""
+
+    def test_exact_key_bytes_after_a_delivery_make_the_tuple_infeasible(self):
+        ds, flex, ref = good(100, 100)
+        ds, flex, ref = copy.deepcopy(ds), copy.deepcopy(flex), copy.deepcopy(ref)
+        for m in (flex, ref):  # positive procedures near 4.2, so procedure_min 4.0 keeps them
+            for w in ds["windows"]:
+                if "-pos-" in w["window_id"]:
+                    m[w["window_id"]]["agentsmd-a"] += 1.0
+        hooks = [[proc("c", 2, "c" * 100)]] + [[proc("b", 0)]] * 4
+        for i, (cands, used) in enumerate(zip(hooks, (0, 2000, 2000, 2000, 1920))):
+            w = win(f"w-cal-budget-{i}", "cal-budget", "calibration", cands, session="s-budget", run="r-budget",
+                    seq=i, hook_bytes_used=used)
+            ds["windows"].append(w)
+            score = 3.7 if i == 0 else -4.2  # c fires at procedure_min 3.5 and below, never at 4.0
+            ref[w["window_id"]] = {c["id"]: score for c in cands}
+            flex[w["window_id"]] = {c["id"]: score + 0.001 for c in cands}
+        r = run(ds, flex, ref, profile="release")
+        self.assertTrue(r["passed"], r["failures"])
+        self.assertTrue(r["release_gate_passed"])
+        self.assertEqual(r["chosen"], {"procedure_min": 4.0, "library_min": 3.0, "library_inline_min": 5.0,
+                                       "runbook_min": 3.0})
+        self.assertEqual(r["calibration"]["violations"], {"byte": 0, "state": 0, "eligibility": 0})
+        cal = [w for w in C.parse_dataset(ds, T0) if w.half == "calibration"]
+        fams = C.prepare(cal, flex)
+        table = dict(C.tabulate(fams))
+        for idx, viol in (((19, 18, 22, 18), 1), ((20, 18, 22, 18), 0)):  # (3.5, 3, 5, 3) and (4, 3, 5, 3)
+            t = tuple(C.GRID[j] for j in idx)
+            self.assertEqual(table[idx], exact_counts(cal, flex, t), t)
+            self.assertEqual(table[idx][C.VIOLATION_F], viol, t)
+        self.assertGreater(C._f1_sum(table[(19, 18, 22, 18)]), C._f1_sum(table[(20, 18, 22, 18)]))
+
+
+def flip_windows(n_inline, n_long, inline_flips, long_flips):
+    """Library entries at T = (0, 0, 1, 0): inline-eligible ones and long (pointer-only) ones. A flipped entry
+    scores 0.5 on flex and 1.5 on bf16: it fires the pointer either way and crosses only the inline threshold."""
+    ws, flex, ref = [], {}, {}
+    for i in range(n_inline + n_long):
+        inline = i < n_inline
+        c = lib(f"e{i}", 2, inline="Inline body." if inline else None)
+        wid = f"fw-{i}"
+        ws.append(win(wid, f"ff-{i}", "verification", [c, proc("a", 2), rb(f"r{i}", 2)]))
+        flipped = i < inline_flips if inline else i - n_inline < long_flips
+        ref[wid] = {c["id"]: 1.5, "agentsmd-a": 1.0, f"runbook/r{i}.md": 1.0}
+        flex[wid] = {**ref[wid], c["id"]: 0.5 if flipped else 1.5}
+    return C.parse_dataset(dataset(ws), T0), flex, ref
+
+
+class InlineFlipTest(unittest.TestCase):
+    """Neon Blocking #1, Opus N6: the inline flip rate is over inline-eligible Library entries only."""
+
+    def test_inline_flip_denominator(self):
+        for name, args, pairs, flipped, verdict in (
+                ("dilution", (10, 90, 1, 0), 10, 1, "fail"),   # 1/100 = 1% would pass; 1/10 = 10% fails
+                ("phantom", (10, 90, 0, 10), 10, 0, "pass"),   # 10/100 would fail; long entries have no inline tier
+                ("all long", (0, 90, 0, 10), 0, 0, "fail")):   # no inline pair at all: undefined, fail closed
+            with self.subTest(name):
+                windows, flex, ref = flip_windows(*args)
+                res = C.flips(windows, flex, ref, T)
+                self.assertEqual((res["library_inline"]["pairs"], res["library_inline"]["flips"]), (pairs, flipped))
+                self.assertEqual(res["library_pointer"], {"flips": 0, "pairs": 100 if pairs else 90, "rate": 0.0})
+                inline = [m for m in C.flip_failures("verification", res) if "library_inline" in m]
+                self.assertEqual("fail" if inline else "pass", verdict, inline)
+                if not pairs:
+                    self.assertEqual(inline, ["verification library_inline: no pairs, flip rate undefined"])
+
+
+class CalibrationFlipTest(unittest.TestCase):
+    """Astra H1: the flip gate holds on the calibration half too."""
+
+    def test_corrupted_calibration_reference_fails(self):
+        ds, flex, ref = good(40, 60)
+        ref = copy.deepcopy(ref)
+        for w in ds["windows"]:
+            if w["half"] == "calibration":
+                ref[w["window_id"]] = dict.fromkeys(ref[w["window_id"]], -7.0)
+        r = run(ds, flex, ref)
+        self.assertFalse(r["passed"])
+        self.assertIsNone(r["policy"])
+        self.assertIn("calibration procedure: 40/200 fire flips > 1%", r["failures"])
+        self.assertEqual(r["calibration"]["flips"]["runbook"]["flips"], 40)
+        self.assertEqual(r["verification"]["flips"]["procedure"]["flips"], 0)
+        self.assertGreater(r["calibration"]["drift"]["all"]["max_abs"], 10)
+        self.assertAlmostEqual(r["verification"]["drift"]["all"]["max_abs"], 0.001, places=9)
+
+
+class W4GuardTest(unittest.TestCase):
+    """Astra B4, Neon Blocking #2, Opus N2/N3: W4 is refused in every spelling, field and path form."""
+
+    def setUp(self):
+        self.ds, self.flex, self.ref = good(2, 1)
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def test_markers(self):
+        for name in ("fromW4_dev", "B3W4_holdout", "liveW4-holdout", "w-4_holdout", "w_4", "\uff57\uff14",
+                     "\uff37\uff14_holdout", "w\u200b4_dev", "pr3-w4", "W4"):
+            self.assertTrue(C.names_w4(name), name)
+        for name in ("w40", "w400_dev", "aw4", "rw4x", "w5_holdout", "window-4", "pr3-log", "w14"):
+            self.assertFalse(C.names_w4(name), name)
+
+    def test_identity_fields(self):
+        for key in ("window_id", "family_id", "session_id", "run_id", "epoch", "source", "split", "origin"):
+            for name in ("fromW4_dev", "w-4_holdout", "\uff57\uff14"):
+                with self.subTest(key=key, name=name):
+                    ds = copy.deepcopy(self.ds)
+                    ds["windows"][0][key] = name
+                    with self.assertRaisesRegex(C.InputError, "names W4"):
+                        C.parse_dataset(ds, T0)
+        ds = copy.deepcopy(self.ds)
+        ds["windows"][0]["tags"] = ["live", "liveW4-holdout"]
+        with self.assertRaisesRegex(C.InputError, "names W4"):
+            C.parse_dataset(ds, T0)
+        ds = copy.deepcopy(self.ds)
+        ds["windows"][0]["window_id"] = "w40"  # not a marker
+        C.parse_dataset(ds, T0)
+
+    def test_score_file_metadata(self):
+        windows = C.parse_dataset(self.ds, T0)
+        for edit in (lambda d: d.update(source="B3W4_holdout"), lambda d: d.update(note="fromW4_dev"),
+                     lambda d: d["digests"].update(adapter="/adapters/liveW4-holdout"),
+                     lambda d: d["records"][0].update(origin="w-4_holdout")):
+            doc = scores_doc(C.FLEX, self.ds, self.flex)
+            edit(doc)
+            with self.assertRaisesRegex(C.InputError, "names W4"):
+                C.parse_scores(doc, C.FLEX, windows, self.ds["dataset"], T0)
+
+    def test_paths_are_checked_resolved_before_reading(self):
+        w4 = self.dir / "W4_dev"
+        w4.mkdir()
+        (w4 / "windows.json").write_text(json.dumps(self.ds))
+        link = self.dir / "fresh.json"
+        link.symlink_to(w4 / "windows.json")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("read before the W4 guard")):
+            with self.assertRaisesRegex(C.InputError, "names W4"):
+                C.load_json(link)  # a symlink into a W4 directory
+            with contextlib.chdir(w4):
+                with self.assertRaisesRegex(C.InputError, "names W4"):
+                    C.load_json("windows.json")  # a relative path inside a W4 directory
+            with self.assertRaisesRegex(C.InputError, "names W4"):
+                C.load_json(self.dir / "\uff57\uff14_holdout.json")
+        fine = self.dir / "w40" / "windows.json"
+        fine.parent.mkdir()
+        fine.write_text(json.dumps(self.ds))
+        self.assertEqual(C.load_json(fine)["dataset"], self.ds["dataset"])
+
+    def test_millisecond_timestamps(self):
+        ds = copy.deepcopy(self.ds)
+        ds["windows"][0]["received_at"] = T0 * 1000
+        with self.assertRaisesRegex(C.InputError, "received_at .* expected epoch seconds, not milliseconds"):
+            C.parse_dataset(ds, T0)
+        with self.assertRaisesRegex(C.InputError, "log_start_ts .* expected epoch seconds, not milliseconds"):
+            C.parse_dataset(self.ds, T0 * 1000)
+        doc = scores_doc(C.FLEX, self.ds, self.flex)
+        doc["log_start_ts"] = T0 * 1000
+        with self.assertRaisesRegex(C.InputError, "not milliseconds"):
+            C.parse_scores(doc, C.FLEX, C.parse_dataset(self.ds, T0), self.ds["dataset"], T0)
+
+
+class ScoreProvenanceTest(unittest.TestCase):
+    """Astra B5, Neon Note 3: card digests by type, and the scoring run's log_start_ts."""
+
+    def setUp(self):
+        self.ds, self.flex, self.ref = good(2, 1)
+        self.windows = C.parse_dataset(self.ds, T0)
+
+    def parse(self, doc, role=C.FLEX, ts=T0):
+        return C.parse_scores(doc, role, self.windows, self.ds["dataset"], ts)
+
+    def test_card_hash_by_type(self):
+        for i, value, pattern in ((2, None, "library 'library/x0.md' card_hash"),
+                                  (2, "A" * 64, "library 'library/x0.md' card_hash"),
+                                  (5, None, "runbook 'runbook/r0.md' card_hash"),
+                                  (0, SHA, "procedure 'agentsmd-a' has a card_hash")):
+            doc = scores_doc(C.FLEX, self.ds, self.flex)
+            doc["records"][0]["entries"][i]["card_hash"] = value
+            with self.assertRaisesRegex(C.InputError, pattern):
+                self.parse(doc)
+        doc = scores_doc(C.FLEX, self.ds, self.flex)
+        del doc["records"][0]["entries"][3]["card_hash"]
+        with self.assertRaisesRegex(C.InputError, "card_hash"):
+            self.parse(doc)
+
+    def test_log_start_ts_provenance(self):
+        doc = scores_doc(C.FLEX, self.ds, self.flex)
+        del doc["log_start_ts"]
+        with self.assertRaisesRegex(C.InputError, "no log_start_ts provenance"):
+            self.parse(doc)
+        doc = scores_doc(C.FLEX, self.ds, self.flex)
+        doc["log_start_ts"] = T0 - 3600
+        with self.assertRaisesRegex(C.InputError, "scored with log_start_ts"):
+            self.parse(doc)
+        for bad in (None, "1", True, float("nan")):
+            doc["log_start_ts"] = bad
+            with self.assertRaisesRegex(C.InputError, "log_start_ts"):
+                self.parse(doc)
+        ref = scores_doc(C.REF, self.ds, self.ref)
+        ref["log_start_ts"] = T0 + 1
+        with self.assertRaisesRegex(C.InputError, "different log_start_ts"):
+            C.check_parity(self.parse(scores_doc(C.FLEX, self.ds, self.flex), ts=None), self.parse(ref, C.REF, None))
+        ds, flex, ref = good(40, 60)
+        doc = scores_doc(C.REF, ds, ref)
+        doc["log_start_ts"] = T0 + 1
+        with self.assertRaisesRegex(C.InputError, "scored with log_start_ts"):
+            C.calibrate_and_verify(ds, scores_doc(C.FLEX, ds, flex), doc, log_start_ts=T0, policy_id="pilot-1",
+                                   gate_profile="pilot")
+
+    def test_missing_recompiles(self):
+        doc = scores_doc(C.FLEX, self.ds, self.flex)
+        del doc["digests"]["recompiles"]
+        with self.assertRaisesRegex(C.InputError, "recompiles is missing"):
+            self.parse(doc)
+
+
+class PolicyIdTest(unittest.TestCase):
+    """Astra H5: the pilot marker is an ASCII-delimited token."""
+
+    def test_pilot_token(self):
+        for pid in ("flex-pilot-1", "pilot", "PILOT_2027", "flex.pilot", "a-pilot.b"):
+            C._check_policy_id(pid, "pilot")
+            with self.assertRaisesRegex(C.InputError, "release policy_id must not"):
+                C._check_policy_id(pid, "release")
+        for pid in ("flex-p\u0131lot-1", "copilot-1", "flex-pilots", "pilotx", "flex-1"):
+            with self.assertRaisesRegex(C.InputError, "pilot policy_id must contain the token"):
+                C._check_policy_id(pid, "pilot")
+            C._check_policy_id(pid, "release")
+        for pid in (" flex-pilot-1", "flex-pilot-1 ", "", " "):
+            with self.assertRaisesRegex(C.InputError, "whitespace"):
+                C._check_policy_id(pid, "pilot")
 
 
 # ---- the GPU runner ---------------------------------------------------------------------------------------
@@ -806,6 +1202,14 @@ def live_dataset(n=4):
     return dataset(windows)
 
 
+def flex_config():
+    cfg = json.loads((ROOT / "deploy/cue/service.example.json").read_text())
+    cfg["variants"]["q4b-cloud-step64-w8a8c"]["attention"] = "flex"
+    for v in cfg["variants"].values():
+        v["instruction"] = "Judge the entry."
+    return cfg
+
+
 class ScorePairTest(unittest.TestCase):
     def test_flex_runs_under_fail_on_recompile_and_pins_digests(self):
         torch = FakeTorch()
@@ -835,15 +1239,13 @@ class ScorePairTest(unittest.TestCase):
         self.assertFalse(report["passed"])  # four windows are far from 180
         self.assertIn("windows: 4 < 180", report["failures"])
 
-    def test_without_set_stance_recompiles_are_unproven(self):
+    def test_without_set_stance_nothing_is_scored(self):
         torch = FakeTorch(with_stance=False)
-        ds = live_dataset()
-        out = C.score_pair(fake_scorer(torch), fake_scorer(torch), ds, log_start_ts=T0, flex_meta=META[C.FLEX],
-                           ref_meta=META[C.REF], torch_module=torch)
-        self.assertIsNone(out[C.FLEX]["digests"]["recompiles"])
-        report = C.calibrate_and_verify(ds, out[C.FLEX], out[C.REF], log_start_ts=T0, policy_id="pilot-1",
-                                        gate_profile="pilot")
-        self.assertIn(f"{C.FLEX}: recompiles None, must be proven 0", report["failures"])
+        flex, ref = fake_scorer(torch), fake_scorer(torch)
+        with self.assertRaisesRegex(C.CalibrationError, "set_stance is unavailable"):
+            C.score_pair(flex, ref, live_dataset(), log_start_ts=T0, flex_meta=META[C.FLEX], ref_meta=META[C.REF],
+                         torch_module=torch)
+        self.assertEqual((flex.calls, ref.calls), (0, 0))
 
     def test_a_recompile_aborts(self):
         torch = FakeTorch()
@@ -907,8 +1309,7 @@ class ScorePairTest(unittest.TestCase):
         def scorer(model, instruction, adapter, quant, compile, attention="sdpa"):
             made.append((model, adapter, quant, compile, attention))
             return fake_scorer(torch, need_stance=attention == "flex")
-        cfg = json.loads((ROOT / "deploy/cue/service.example.json").read_text())
-        cfg["variants"]["q4b-cloud-step64-w8a8c"]["attention"] = "flex"
+        cfg = flex_config()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "service.json"
             path.write_text(json.dumps(cfg))
@@ -922,6 +1323,145 @@ class ScorePairTest(unittest.TestCase):
         self.assertEqual(out[C.REF]["digests"]["quant"], "none")
         with self.assertRaisesRegex(C.InputError, "names W4"):
             C.score_pair_from_config(path, "a", "b", dict(live_dataset(), source="W4-dev"), T0)
+
+
+def userless(ds):
+    """The dataset with window 0's request holding no user message (``window.NoMessage``)."""
+    ds = copy.deepcopy(ds)
+    w = ds["windows"][0]
+    w["request"]["items"] = [["asst", "Done."]]
+    w["input_sha"] = C.canonical_sha(w["request"])
+    return ds
+
+
+class RunnerHardeningTest(unittest.TestCase):
+    """Astra H2/H3, Neon Notes 2/4: the GPU runner fails closed before warm-up, and loads one model at a time."""
+
+    def scorers(self, torch, **flex_kw):
+        return fake_scorer(torch, **flex_kw), fake_scorer(torch)
+
+    def pair(self, flex, ref, ds=None, torch=None):
+        return C.score_pair(flex, ref, ds or live_dataset(), log_start_ts=T0, flex_meta=META[C.FLEX],
+                            ref_meta=META[C.REF], torch_module=torch)
+
+    def test_scorer_output_must_cover_every_entry(self):
+        torch = FakeTorch()
+        flex, ref = self.scorers(torch)
+        score = flex.score
+        flex.score = lambda *a, **k: (lambda out: (out[0][:-1], out[1]))(score(*a, **k))
+        with self.assertRaisesRegex(C.CalibrationError, "2 scores for 3 entries"):
+            self.pair(flex, ref, torch=torch)
+
+    def test_sequences_must_be_the_integer_one(self):
+        for bad in (True, 1.0 + 1e-9, "1", None, 2):
+            torch = FakeTorch()
+            with self.subTest(sequences=bad), self.assertRaisesRegex(C.CalibrationError, "sequences, not 1"):
+                self.pair(*self.scorers(torch, sequences=bad), torch=torch)
+
+    def test_a_failing_stance_is_a_calibration_error(self):
+        torch = FakeTorch()
+
+        def broken(name):
+            raise RuntimeError(f"stance {name} not supported")
+        torch.compiler.set_stance = broken
+        with self.assertRaisesRegex(C.CalibrationError, "scoring failed .*stance fail_on_recompile not supported"):
+            self.pair(*self.scorers(torch), torch=torch)
+
+    def test_a_userless_window_is_refused_before_scoring(self):
+        torch = FakeTorch()
+        flex, ref = self.scorers(torch)
+        with self.assertRaisesRegex(C.CalibrationError, "NoMessage: no user message"):
+            self.pair(flex, ref, ds=userless(live_dataset()), torch=torch)
+        self.assertEqual((flex.calls, ref.calls), (0, 0))
+
+    def config(self, d, cfg=None):
+        path = Path(d) / "service.json"
+        path.write_text(cfg if isinstance(cfg, str) else json.dumps(cfg or flex_config()))
+        return path
+
+    def from_config(self, path, torch, events, ds=None):
+        def scorer(model, instruction, adapter, quant, compile, attention="sdpa"):
+            role = "flex" if attention == "flex" else "ref"
+            events.append(f"load {role}")
+            s = fake_scorer(torch, need_stance=role == "flex")
+            score = s.score
+
+            def scored(*a, **k):
+                events.append(f"score {role}")
+                return score(*a, **k)
+            s.score = scored
+            return s
+
+        def warm(scorer, variant):
+            events.append(f"warm {variant.attention}")
+        real = gc.collect
+        with mock.patch.object(qwen, "Scorer", scorer), mock.patch.object(service, "_warmup", warm), \
+                mock.patch("gc.collect", lambda *a: (events.append("gc"), real(*a))[1]):
+            return C.score_pair_from_config(path, "q4b-cloud-step64-w8a8c", "q4b-cloud-step64-bf16",
+                                            ds or live_dataset(), T0, torch_module=torch)
+
+    def test_missing_set_stance_is_refused_before_any_model_loads(self):
+        events = []
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(C.CalibrationError, "set_stance is unavailable"):
+                self.from_config(self.config(d), FakeTorch(with_stance=False), events)
+        self.assertEqual(events, [])
+
+    def test_one_model_at_a_time(self):
+        torch = FakeTorch()
+        cleared = []
+
+        class Cuda:
+            @staticmethod
+            def is_available():
+                return True
+
+            @staticmethod
+            def empty_cache():
+                cleared.append(alive())
+                events.append("empty_cache")
+        torch.cuda = Cuda
+        events, refs = [], []
+        alive = lambda: [r() is not None for r in refs]  # noqa: E731
+        real_score_file = C._score_file
+
+        def tracked(scorer, *a, **k):
+            refs.append(weakref.ref(scorer))
+            return real_score_file(scorer, *a, **k)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(C, "_score_file", tracked):
+            out = self.from_config(self.config(d), torch, events)
+        n = len(live_dataset()["windows"])
+        self.assertEqual(events, ["load flex", "warm flex", *["score flex"] * n, "gc", "empty_cache",
+                                  "load ref", "warm sdpa", *["score ref"] * n, "gc", "empty_cache"])
+        self.assertEqual(cleared, [[False], [False, False]])  # each scorer is gone before the cache is emptied
+        self.assertEqual(out[C.FLEX]["digests"]["stance"], "fail_on_recompile")
+        self.assertEqual(out[C.REF]["digests"]["recompiles"], 0)
+
+    def test_unusable_configs_are_input_errors(self):
+        cfg = flex_config()
+        bad_variant = copy.deepcopy(cfg)
+        bad_variant["variants"]["q4b-cloud-step64-bf16"]["attention"] = "cuda"
+        huge = copy.deepcopy(cfg)
+        huge["variants"]["q4b-cloud-step64-bf16"]["threshold"] = 10 ** 400
+        for name, text in (("malformed", "{not json"), ("bad variant", json.dumps(bad_variant)),
+                           ("variants list", json.dumps({**cfg, "variants": []})),
+                           ("huge threshold", json.dumps(huge))):
+            events = []
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                with self.assertRaisesRegex(C.InputError, "unusable service config"):
+                    self.from_config(self.config(d, text), FakeTorch(), events)
+                self.assertEqual(events, [])
+        events = []
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(C.CalibrationError, "no user message"):
+                self.from_config(self.config(d), FakeTorch(), events, ds=userless(live_dataset()))
+        self.assertEqual(events, [])
+        other = flex_config()
+        other["variants"]["q4b-cloud-step64-bf16"]["instruction"] = "Another instruction."
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaisesRegex(C.CalibrationError, "same text instruction"):
+                self.from_config(self.config(d, other), FakeTorch(), events)
+        self.assertEqual(events, [])
 
 
 # ---- CLI --------------------------------------------------------------------------------------------------
@@ -993,6 +1533,67 @@ class CliTest(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
         self.assertFalse(out.exists())
 
+    def assert_clean_exit_2(self, done, *never_written, message=None):
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        if message:
+            self.assertIn(message, done.stderr)
+        for p in never_written:
+            self.assertFalse(Path(p).exists(), p)
+
+    def test_unusable_numbers_and_digests_exit_2(self):
+        out = self.dir / "policy.json"
+        raw = json.dumps(self.ds)
+        for name, text, message in (
+                ("400-digit int", raw.replace(f'"received_at": {T0 + 10}', '"received_at": ' + "9" * 400, 1),
+                 "received_at must be finite positive epoch seconds"),
+                ("1e999", raw.replace(f'"received_at": {T0 + 10}', '"received_at": 1e999', 1), "not finite"),
+                ("5000-digit int", raw.replace(f'"received_at": {T0 + 10}', '"received_at": ' + "9" * 5000, 1),
+                 "dataset.json")):
+            with self.subTest(name):
+                self.assertNotEqual(text, raw)
+                self.paths["dataset"].write_text(text)
+                self.assert_clean_exit_2(self.cli("--out-policy", str(out)), out, message=message)
+        self.paths["dataset"].write_text(raw)
+        doc = scores_doc(C.FLEX, self.ds, self.flexs)
+        del doc["digests"]["recompiles"]
+        self.paths["flex"].write_text(json.dumps(doc))
+        self.assert_clean_exit_2(self.cli("--out-policy", str(out)), out, message="recompiles is missing")
+
+    def test_colliding_outputs_exit_2_before_any_work(self):
+        same = self.dir / "out.json"
+        done = self.cli("--out-policy", str(same), "--report", str(self.dir / "." / "out.json"))
+        self.assert_clean_exit_2(done, same, message="output paths collide")
+        self.assertEqual(done.stdout, "")  # refused before calibrating: no report was printed
+
+    def score_cli(self, config_text, dataset):
+        cfg, ds = self.dir / "service.json", self.dir / "live.json"
+        cfg.write_text(config_text)
+        ds.write_text(json.dumps(dataset))
+        flex, ref = self.dir / "flex-out.json", self.dir / "ref-out.json"
+        args = [sys.executable, str(self.BIN), "score", "--config", str(cfg), "--flex-variant",
+                "q4b-cloud-step64-w8a8c", "--ref-variant", "q4b-cloud-step64-bf16", "--dataset", str(ds),
+                "--log-start-ts", str(T0), "--out-flex", str(flex), "--out-ref", str(ref)]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=300, cwd=tempfile.gettempdir())
+        for p in (cfg, ds):
+            p.unlink()
+        return done, flex, ref
+
+    def test_score_refuses_unusable_input_with_exit_2(self):
+        cfg = flex_config()
+        bad = copy.deepcopy(cfg)
+        bad["variants"]["q4b-cloud-step64-w8a8c"]["compile"] = False  # flex attention requires compile
+        for name, text, ds, message in (
+                ("malformed config", "{not json", live_dataset(), "unusable service config"),
+                ("invalid service.json", json.dumps(bad), live_dataset(), "unusable service config"),
+                ("userless window", json.dumps(cfg), userless(live_dataset()), "no user message")):
+            with self.subTest(name):
+                done, flex, ref = self.score_cli(text, ds)
+                self.assert_clean_exit_2(done, flex, ref, message=message)
+        args = [sys.executable, str(self.BIN), "score", "--config", "c.json", "--flex-variant", "a", "--ref-variant",
+                "b", "--dataset", "d.json", "--log-start-ts", str(T0), "--out-flex", "o.json", "--out-ref", "./o.json"]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=300, cwd=self.dir)
+        self.assert_clean_exit_2(done, self.dir / "o.json", message="output paths collide")
 
 if __name__ == "__main__":
     unittest.main()

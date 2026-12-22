@@ -122,6 +122,21 @@ def _clean_text(value) -> bool:
         for c in value)
 
 
+def _clean_name(value) -> bool:
+    """``_clean_text`` without surrounding whitespace: ``" p1"`` and ``"p1"`` must never be two names."""
+    return _clean_text(value) and value == value.strip()
+
+
+def _finite(value) -> bool:
+    """A finite non-boolean number; an integer too large for a float is not one (never OverflowError)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def validate_policy(policy, where: str = "policy") -> dict:
     """One calibrated policy tuple, exactly the eight ``knowledge.json`` keys, or ValueError. Nothing is coerced."""
     if not isinstance(policy, dict):
@@ -131,16 +146,16 @@ def validate_policy(policy, where: str = "policy") -> dict:
         missing, extra = sorted(set(POLICY_KEYS) - keys), sorted(keys - set(POLICY_KEYS))
         raise ValueError(f"{where} needs exactly {', '.join(POLICY_KEYS)} (missing {missing}, extra {extra})")
     for key in ("policy_id", "adapter"):
-        if not _clean_text(policy[key]):
-            raise ValueError(f"{where}.{key} must be non-empty text without control characters")
+        if not _clean_name(policy[key]):
+            raise ValueError(f"{where}.{key} must be non-empty text without control characters or surrounding "
+                             "whitespace")
     if not isinstance(policy["backend"], str) or policy["backend"] not in ("sdpa", "flex"):
         raise ValueError(f"{where}.backend must be sdpa or flex")
     sha = policy["instruction_sha"]
     if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
         raise ValueError(f"{where}.instruction_sha must be 64 lowercase hex digits")
     for key in POLICY_THRESHOLDS:
-        v = policy[key]
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        if not _finite(policy[key]):
             raise ValueError(f"{where}.{key} must be a finite number")
     if not policy["library_min"] < policy["library_inline_min"]:
         raise ValueError(f"{where}.library_min must be below library_inline_min")
@@ -155,7 +170,7 @@ def _stage2(vid: str, spec: dict):
     if has_contract != has_policies:
         raise ValueError(f"{vid}: stage2_contract and policies are configured together or not at all")
     contract, policies = spec["stage2_contract"], spec["policies"]
-    if not _clean_text(contract) or contract != contract.strip():
+    if not _clean_name(contract):
         raise ValueError(f"{vid}: stage2_contract must be non-empty text without control characters or "
                          "surrounding whitespace")
     if not isinstance(policies, dict) or not policies:
@@ -164,8 +179,9 @@ def _stage2(vid: str, spec: dict):
         validate_policy(policies, f"{vid}: policies")
     else:
         for name, policy in policies.items():
-            if not _clean_text(name):
-                raise ValueError(f"{vid}: policy names must be non-empty text without control characters")
+            if not _clean_name(name):
+                raise ValueError(f"{vid}: policy names must be non-empty text without control characters or "
+                                 "surrounding whitespace")
             validate_policy(policy, f"{vid}: policies[{name!r}]")
     return contract, copy.deepcopy(policies)
 
