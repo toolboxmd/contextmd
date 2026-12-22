@@ -1780,6 +1780,9 @@ def score_pair_from_config(config_path, flex_id: str, ref_id: str, dataset, log_
             if vid not in cfg["variants"]:
                 raise CalibrationError(f"unknown variant {vid!r}")
             variants[role] = service.Variant(vid, cfg["variants"][vid])
+            if variants[role].cascade is not None:  # its replies are not one model's scores (#111)
+                raise CalibrationError(f"{role}: variant {vid!r} has a cascade; calibration scores single-model "
+                                       "variants only")
         specs = {role: v.spec for role, v in variants.items()}
         metas = _pair_metas(*({"variant": vid, "model": specs[role]["model"], "adapter": specs[role].get("adapter"),
                                "quant": specs[role].get("quant", "none"), "attention": variants[role].attention,

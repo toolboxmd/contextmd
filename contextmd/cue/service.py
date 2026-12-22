@@ -42,6 +42,21 @@ validated when the variant loads (an invalid value, or one of the two without th
 card-bearing replies then add ``stage2_contract`` and ``policies`` exactly as configured. Replies to requests
 without cards, the card reply of a variant without them and ``/health`` do not change.
 
+Knowledge cascade (#111): a variant may name an opt-in ``cascade`` {``gate_variant``, ``gate_min``, ``top_m``,
+``max_knowledge_cards``} in ``service.json``. It acts only on the admitted knowledge cards of card-bearing
+requests; pinned entries are never gated, narrowed or capped, and requests without cards are answered exactly as
+without it. With ``gate_variant`` (another variant without a cascade of its own; ``gate_min`` and ``top_m``
+required), that model scores the admitted knowledge cards first, in the same GPU slot: if their maximum is below
+``gate_min`` the primary model scores only the pinned entries (none means no forward pass), otherwise it scores the
+pinned entries and the ``top_m`` best cards in one pass. Without one (``gate_min`` or ``max_knowledge_cards``
+required, ``top_m`` refused), one forward pass runs as usual and ``gate_min`` applies to its own knowledge maximum.
+Then ``max_knowledge_cards`` keeps only the best remaining cards. Every rank breaks ties by received order. A card
+the cascade drops is absent from ``scored_ids`` and gets the pruned score, so ``entries_scored`` stays
+``len(scored_ids)``. The card reply adds ``cascade_gate_open``, ``cascade_gate_max``, ``cascade_gate_ms`` (also part
+of ``ms``), ``cascade_promoted`` and ``cascade_capped_out``. Each model plans its own cards before the GPU gate and
+the primary pass reuses its planned token lists; a gate model failure or a non-finite score is HTTP 500
+``{"error": ..., "stage": "gate" | "primary"}``.
+
 Optional pinned entries bypass pruning and leave the full top-K budget for other entries.
 The window is built here (``window.py``), because its format belongs to the adapter. Requests run one at a time on
 the GPU; one still waiting when its deadline passes is dropped, not run. Windows exist only in memory: nothing about
@@ -65,6 +80,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -101,6 +117,7 @@ class Variant:
         else:
             self.prefilter_top_k = raw_k
         self.stage2_contract, self.policies = _stage2(vid, spec)
+        self.cascade = _cascade(vid, spec)
 
     def stage2_fields(self) -> dict:
         """The additive card-reply keys: fresh copies, so a reply can never change the variant."""
@@ -184,6 +201,72 @@ def _stage2(vid: str, spec: dict):
                                  "surrounding whitespace")
             validate_policy(policy, f"{vid}: policies[{name!r}]")
     return contract, copy.deepcopy(policies)
+
+
+CASCADE_KEYS = ("gate_variant", "gate_min", "top_m", "max_knowledge_cards")
+
+
+@dataclass(frozen=True)
+class Cascade:
+    """A variant's opt-in knowledge cascade (#111). Only knowledge cards are gated, narrowed or capped.
+
+    ``gate_variant`` set: that variant scores the admitted knowledge cards first; the knowledge gate opens when
+    their maximum is at least ``gate_min``, and then only the ``top_m`` best of them reach this variant's scorer.
+    ``gate_variant`` None: one forward pass on this variant's scorer, and ``gate_min`` (if set) is applied to the
+    maximum of its own knowledge scores. Either way ``max_knowledge_cards`` (if set) keeps at most that many of
+    the best remaining knowledge cards. Ties always go to the card received first.
+    """
+
+    gate_variant: str | None = None
+    gate_min: float | None = None
+    top_m: int | None = None
+    max_knowledge_cards: int | None = None
+
+
+def _positive_int(value) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+
+def _cascade(vid: str, spec: dict) -> Cascade | None:
+    """The variant's ``Cascade``, or None when it has no ``cascade`` key. Raises ValueError.
+
+    Contradictions are refused rather than ignored: ``top_m`` needs a ``gate_variant``, a ``gate_variant`` needs
+    both ``gate_min`` and ``top_m``, and a single-model cascade needs ``gate_min`` or ``max_knowledge_cards``.
+    That ``gate_variant`` names a variant without a cascade of its own is checked by ``load_config``.
+    """
+    if "cascade" not in spec:
+        return None
+    raw = spec["cascade"]
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(f"{vid}: cascade must be a non-empty object")
+    unknown = sorted(str(k) for k in raw if k not in CASCADE_KEYS)
+    if unknown:
+        raise ValueError(f"{vid}: cascade has unknown keys {unknown} (allowed: {', '.join(CASCADE_KEYS)})")
+    gate_variant = raw.get("gate_variant")
+    gate_min = raw.get("gate_min")
+    top_m = raw.get("top_m")
+    cap = raw.get("max_knowledge_cards")
+    if gate_variant is not None:
+        if not _clean_name(gate_variant):
+            raise ValueError(f"{vid}: cascade.gate_variant must be non-empty text without control characters or "
+                             "surrounding whitespace, or null")
+        if gate_variant == vid:
+            raise ValueError(f"{vid}: cascade.gate_variant must name another variant (null means single-model)")
+    if gate_min is not None and not _finite(gate_min):
+        raise ValueError(f"{vid}: cascade.gate_min must be a finite number or null")
+    if top_m is not None and not _positive_int(top_m):
+        raise ValueError(f"{vid}: cascade.top_m must be a positive integer or null")
+    if cap is not None and not _positive_int(cap):
+        raise ValueError(f"{vid}: cascade.max_knowledge_cards must be a positive integer or null")
+    if gate_variant is not None:
+        if gate_min is None or top_m is None:
+            raise ValueError(f"{vid}: cascade with a gate_variant needs both gate_min and top_m")
+    else:
+        if top_m is not None:
+            raise ValueError(f"{vid}: cascade.top_m needs a gate_variant")
+        if gate_min is None and cap is None:
+            raise ValueError(f"{vid}: cascade without a gate_variant needs gate_min or max_knowledge_cards")
+    return Cascade(gate_variant, None if gate_min is None else float(gate_min), top_m, cap)
 
 
 def _moment_priority(kind: str | None) -> int:
@@ -296,8 +379,15 @@ def load_config(path: Path) -> dict:
             raise ValueError(f"{path}: missing {key}")
     if cfg["active"] not in cfg["variants"]:
         raise ValueError(f"{path}: active variant {cfg['active']!r} is not in variants")
-    for vid, spec in cfg["variants"].items():
-        Variant(vid, spec)
+    variants = {vid: Variant(vid, spec) for vid, spec in cfg["variants"].items()}
+    for vid, v in variants.items():  # a gate is one plain variant: it exists and has no cascade of its own
+        gid = None if v.cascade is None else v.cascade.gate_variant
+        if gid is None:
+            continue
+        if gid not in variants:
+            raise ValueError(f"{path}: {vid}: cascade.gate_variant {gid!r} is not in variants")
+        if variants[gid].cascade is not None:
+            raise ValueError(f"{path}: {vid}: cascade.gate_variant {gid!r} has a cascade itself")
     return cfg
 
 
@@ -368,8 +458,96 @@ def _card_scorer(scorer) -> bool:
         and hasattr(scorer, "suf")
 
 
+class CascadeFailure(Exception):
+    """A cascade step whose result cannot be trusted: HTTP 500 with this body, and nothing is scored."""
+
+    def __init__(self, error: str, stage: str):
+        self.body = {"error": error, "stage": stage}
+        super().__init__(f"{stage}: {error}")
+
+
+def _no_docs_info(scorer, pre) -> dict:
+    """What ``qwen.Scorer.score`` returns as info for no docs, without calling it: no sequence is run."""
+    prefix_ids, cut = pre
+    return {"window_tokens": len(prefix_ids) - len(scorer.pre) - len(scorer.head), "window_cut": cut,
+            "sequences": 0}
+
+
+def run_cascade(cascade: Cascade, entries: list[dict], text: str, plan, gate_plan, score, gate_scorer,
+                scorer):
+    """Score one admitted card request through ``cascade``, inside the GPU gate. Nothing is encoded here.
+
+    ``plan`` is ``routing.plan(entries, text, scorer)``; ``gate_plan`` is ``routing.plan`` of the admitted
+    knowledge cards alone on ``gate_scorer`` (None when there is no gate scorer or no admitted knowledge card).
+    ``score`` is the bound ``scorer.score``; with nothing to score it is not called at all.
+    Pinned entries are always scored and kept. Returns ``(selected_idx, scores, info, fields)``: the kept
+    entries in received order, their primary scores, the primary ``score`` info and the additive reply keys.
+    Raises ``CascadeFailure`` (HTTP 500); a ``score`` failure propagates as in the single-stage path.
+    """
+    pos = {i: k for k, i in enumerate(plan.selected)}
+    pinned = [i for i in plan.selected if "card" not in entries[i]]
+    knowledge = [i for i in plan.selected if "card" in entries[i]]
+    gate_ms = 0.0
+    if cascade.gate_variant is None:  # one forward pass, exactly as without a cascade
+        primary_idx = plan.selected
+        if primary_idx:
+            scores, info = score(text, plan.docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
+        else:
+            scores, info = [], _no_docs_info(scorer, plan.pre)
+    else:
+        gate_max, kept = None, []
+        gate_admitted = [] if gate_plan is None else [knowledge[j] for j in gate_plan.selected]
+        if gate_admitted:
+            t = time.monotonic()
+            try:
+                gate_scores, _ = gate_scorer.score(text, gate_plan.docs, pre=gate_plan.pre,
+                                                   doc_tokens=gate_plan.doc_tokens)
+            except Exception as exc:  # out of memory on the gate model answers 500, never a silent fallback
+                raise CascadeFailure(type(exc).__name__, "gate") from exc
+            gate_ms = (time.monotonic() - t) * 1000
+            gate_scores = list(gate_scores)
+            if len(gate_scores) != len(gate_admitted):
+                raise CascadeFailure("score_count", "gate")
+            if not all(_finite(s) for s in gate_scores):
+                raise CascadeFailure("non_finite_score", "gate")
+            gate_max = max(gate_scores)
+            if gate_max >= cascade.gate_min:  # the top_m best by gate score; ties go to the earlier card
+                ranked = sorted(zip(gate_scores, gate_admitted), key=lambda p: (-p[0], p[1]))
+                kept = sorted(i for _, i in ranked[:cascade.top_m])
+        # A subset of the planned pack: the already-encoded token lists, in received order, one sequence.
+        primary_idx = sorted(pinned + kept)
+        if primary_idx:
+            scores, info = score(text, [plan.docs[pos[i]] for i in primary_idx], pre=plan.pre,
+                                 doc_tokens=[plan.doc_tokens[pos[i]] for i in primary_idx])
+        else:  # gate closed and nothing pinned: no primary call, no forward pass
+            scores, info = [], _no_docs_info(scorer, plan.pre)
+    scores = list(scores)
+    if len(scores) != len(primary_idx):
+        raise CascadeFailure("score_count", "primary")
+    if not all(_finite(s) for s in scores):  # pinned and knowledge alike: every reply score is a real number
+        raise CascadeFailure("non_finite_score", "primary")
+    primary = dict(zip(primary_idx, scores))
+    if cascade.gate_variant is None:
+        gate_max = max((primary[i] for i in knowledge), default=None)
+        gate_open = gate_max is not None and (cascade.gate_min is None or gate_max >= cascade.gate_min)
+        kept = knowledge if gate_open else []
+    else:
+        gate_open = gate_max is not None and gate_max >= cascade.gate_min
+    promoted = len(kept)
+    capped_out = 0
+    cap = cascade.max_knowledge_cards
+    if gate_open and cap is not None and len(kept) > cap:  # the best by primary score; ties to the earlier card
+        best = sorted(kept, key=lambda i: (-primary[i], i))[:cap]
+        capped_out = len(kept) - len(best)
+        kept = sorted(best)
+    selected = sorted(pinned + kept)
+    fields = {"cascade_gate_open": gate_open, "cascade_gate_max": gate_max, "cascade_gate_ms": round(gate_ms, 1),
+              "cascade_promoted": promoted, "cascade_capped_out": capped_out}
+    return selected, [primary[i] for i in selected], info, fields
+
+
 def make_server(host: str, port: int, variant: Variant, scorer,
-                prefilter_top_k: int | None = None) -> ThreadingHTTPServer:
+                prefilter_top_k: int | None = None, gate_scorer=None) -> ThreadingHTTPServer:
     """A server for one variant.
 
     ``scorer`` is a ``qwen.Scorer``: ``scorer.score(window, docs, pre=None, doc_tokens=None) -> (scores,
@@ -377,7 +555,20 @@ def make_server(host: str, port: int, variant: Variant, scorer,
     requests pass the plan's ``pre`` and ``doc_tokens``, so nothing is encoded in the gate). A bare
     ``score(window, docs)`` callable still serves requests without cards; it answers card-bearing requests
     with 501.
+
+    ``gate_scorer`` is the loaded ``gate_variant`` of ``variant.cascade`` (#111) and is required exactly when
+    one is configured: a missing or unexpected one is ValueError here, at startup, never a silent fallback.
     """
+    cascade = variant.cascade
+    gated = cascade is not None and cascade.gate_variant is not None
+    if gated and gate_scorer is None:
+        raise ValueError(f"{variant.id}: cascade.gate_variant {cascade.gate_variant!r} needs a gate_scorer")
+    if not gated and gate_scorer is not None:
+        raise ValueError(f"{variant.id}: a gate_scorer was given but the variant has no cascade.gate_variant")
+    if cascade is not None and not (_card_scorer(scorer) and hasattr(scorer, "pre") and hasattr(scorer, "head")):
+        raise ValueError(f"{variant.id}: a cascade needs a card scorer (score, prefix, doc, count, suf, pre and head)")
+    if gated and not _card_scorer(gate_scorer):
+        raise ValueError(f"{variant.id}: the gate_scorer needs score, prefix, doc, count and suf")
     score = scorer.score if callable(getattr(scorer, "score", None)) else scorer
     cards_supported = _card_scorer(scorer)
     gate = _PriorityGate()
@@ -429,7 +620,7 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 return self.reply(400, {"error": f"{type(exc).__name__}: {exc}"})
 
             entries = req["entries"]
-            plan = None
+            plan = gate_plan = None
             if routing.carries_card(entries):
                 if not cards_supported:
                     return self.reply(501, {"error": "card_unsupported"})
@@ -440,6 +631,18 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 except Exception as exc:  # a tokenizer failure answers, never drops the call
                     return self.reply(500, {"error": type(exc).__name__})
                 selected_idx, selected_docs = plan.selected, plan.docs
+                knowledge_idx = [i for i in plan.selected if "card" in entries[i]]
+                if gated and knowledge_idx:  # the gate model's own cards and prefix, sized before the GPU gate
+                    try:
+                        gate_plan = routing.plan([entries[i] for i in knowledge_idx], text, gate_scorer)
+                    except routing.Rejected as exc:  # its index is into the knowledge slice: name the entry
+                        body = dict(exc.body)
+                        j = body.get("index")
+                        if not isinstance(j, bool) and isinstance(j, int) and 0 <= j < len(knowledge_idx):
+                            body["index"] = knowledge_idx[j]
+                        return self.reply(400, body)
+                    except Exception as exc:
+                        return self.reply(500, {"error": type(exc).__name__})
             else:
                 all_docs = [e["doc"] for e in entries]
                 effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
@@ -464,11 +667,18 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                 if disconnected():
                     return
                 t = time.monotonic()
+                cascade_fields = {}
                 try:
                     if plan is None:
                         sel_scores, info = score(text, selected_docs)
-                    else:
+                    elif cascade is None:
                         sel_scores, info = score(text, selected_docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
+                    else:
+                        selected_idx, sel_scores, info, cascade_fields = run_cascade(
+                            cascade, entries, text, plan, gate_plan, score, gate_scorer, scorer)
+                except CascadeFailure as exc:
+                    self.reply(500, exc.body)
+                    return
                 except ValueError as exc:
                     self.reply(400, {"error": str(exc)})
                     return
@@ -493,6 +703,7 @@ def make_server(host: str, port: int, variant: Variant, scorer,
                     instruction = variant.spec.get("instruction")
                 out.update(plan.reply_fields(instruction))
                 out.update(variant.stage2_fields())
+                out.update(cascade_fields)  # empty unless the variant has a cascade
             self.reply(200, out)
 
         def log_message(self, *args):  # no access log: windows and moments stay off this host's disk
@@ -539,16 +750,28 @@ def serve(config_path: Path) -> int:
             val = str(cfg[key])
             os.environ.setdefault(key, os.path.expanduser(val) if key == "TORCHINDUCTOR_CACHE_DIR" else val)
     from .qwen import Scorer
-    s = variant.spec
+
+    def load(v):
+        s = v.spec
+        return Scorer(s["model"], s["instruction"], s.get("adapter"), s.get("quant", "none"), bool(s.get("compile")),
+                      attention=v.attention)
+    # A cascade's gate_variant (#111) is loaded and warmed beside the active variant before the process binds.
+    gid = None if variant.cascade is None else variant.cascade.gate_variant
+    gate_variant = None if gid is None else Variant(gid, cfg["variants"][gid])
     t0 = time.time()
-    scorer = Scorer(s["model"], s["instruction"], s.get("adapter"), s.get("quant", "none"), bool(s.get("compile")),
-                    attention=variant.attention)
+    scorer = load(variant)
+    gate_scorer = None if gate_variant is None else load(gate_variant)
     loaded = time.time() - t0
     _warmup(scorer, variant)
-    server = make_server(cfg["host"], int(cfg["port"]), variant, scorer)
-    print(json.dumps({"serving": variant.id, "attention": variant.attention, "threshold": variant.threshold,
-                      "host": cfg["host"], "port": cfg["port"], "load_s": round(loaded, 1),
-                      "warmup_s": round(time.time() - t0 - loaded, 1)}), flush=True)
+    if gate_scorer is not None:
+        _warmup(gate_scorer, gate_variant)
+    server = make_server(cfg["host"], int(cfg["port"]), variant, scorer, gate_scorer=gate_scorer)
+    started = {"serving": variant.id, "attention": variant.attention, "threshold": variant.threshold,
+               "host": cfg["host"], "port": cfg["port"], "load_s": round(loaded, 1),
+               "warmup_s": round(time.time() - t0 - loaded, 1)}
+    if gid is not None:
+        started["gate_variant"] = gid
+    print(json.dumps(started), flush=True)
     server.serve_forever()
     return 0
 
