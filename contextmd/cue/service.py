@@ -15,6 +15,26 @@ API (bound to one address, the tailnet's; the caller is a Chromeria serving modu
                  503 {"error": "expired"} when the request waited past its deadline for the GPU
     GET  /health -> {"ok": true, "adapter": id, "threshold": t, "attention": backend}
 
+Card-bearing requests (``routing.py``, #106): when any entry carries ``"card": {"type", "title", "scope",
+"applies", "matched"}``, pinned entries carry none and every other entry carries one, and ``prefilter_top_k``
+is the literal integer 0 (absent, ``null`` and ``false`` are refused; ``null`` still means 0 without cards),
+the service renders each V2 card itself and admits cards in received order within one 12,288-token sequence.
+Invalid input is one HTTP 400 ``{"error": code, "entry": id, "index": i, ...}`` before the GPU gate, with code
+``card_invalid`` or ``duplicate_id`` (wire errors, before any tokenization), ``fixed_pack_oversize`` (checked
+before any card is built) or ``card_envelope``. Wire errors name the offending entry even for the legacy entry
+rules (missing ``id`` or ``doc``, a ``doc`` over 4,000 code points, a non-boolean ``pinned``), with ``entry``
+null when the entry has no text id. The reply adds
+``card_v1``, ``pack_tokens``, ``cards_admitted``, ``cards_capped``, ``instruction_sha`` and ``card_meta``
+{id: {card_hash, wrapped_tokens}}:
+
+- ``card_meta`` covers every card in the request, admitted or not; ``scored_ids`` shows which entries were
+  scored (pinned entries and admitted cards, in received order), and cards that were not admitted are absent
+  from it. ``cards_capped`` counts admitted cards that had to be shortened, never non-admitted ones.
+- A card request with no pinned entries and no admitted card answers 200 with ``sequences: 0``,
+  ``entries_scored: 0`` and ``scored_ids: []`` without running a forward pass.
+
+Requests without cards are answered exactly as before.
+
 Optional pinned entries bypass pruning and leave the full top-K budget for other entries.
 The window is built here (``window.py``), because its format belongs to the adapter. Requests run one at a time on
 the GPU; one still waiting when its deadline passes is dropped, not run. Windows exist only in memory: nothing about
@@ -38,7 +58,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import prefilter, window as W
+from . import prefilter, routing, window as W
 
 MAX_BODY = 4_194_304
 MAX_ENTRIES = 1024
@@ -188,7 +208,11 @@ def load_config(path: Path) -> dict:
 
 
 def parse_request(raw: bytes) -> dict:
-    """The validated request, or ValueError naming what is wrong."""
+    """The validated request, or ValueError naming what is wrong.
+
+    A card-bearing request is validated whole by ``routing.validate`` in place of the entry checks below, so
+    every entry error names the entry: it raises ``routing.Rejected`` (HTTP 400 with its body) instead.
+    """
     req = json.loads(raw)
     if not isinstance(req, dict):
         raise ValueError("request is not an object")
@@ -204,6 +228,8 @@ def parse_request(raw: bytes) -> dict:
     entries = req.get("entries")
     if not isinstance(entries, list) or not entries or len(entries) > MAX_ENTRIES:
         raise ValueError(f"entries must be a list of 1 to {MAX_ENTRIES}")
+    if routing.carries_card(entries):
+        routing.validate(entries, req.get("prefilter_top_k", routing.OMITTED))
     for e in entries:
         if not (isinstance(e, dict) and isinstance(e.get("id"), str) and isinstance(e.get("doc"), str)
                 and e["doc"] and len(e["doc"]) <= MAX_DOC_CHARS):
@@ -243,9 +269,23 @@ class _CueHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
-def make_server(host: str, port: int, variant: Variant, score,
+def _card_scorer(scorer) -> bool:
+    return all(callable(getattr(scorer, name, None)) for name in ("score", "prefix", "doc", "count")) \
+        and hasattr(scorer, "suf")
+
+
+def make_server(host: str, port: int, variant: Variant, scorer,
                 prefilter_top_k: int | None = None) -> ThreadingHTTPServer:
-    """A server for one variant. ``score(window, docs) -> (scores, info)`` runs on the GPU, one call at a time."""
+    """A server for one variant.
+
+    ``scorer`` is a ``qwen.Scorer``: ``scorer.score(window, docs, pre=None, doc_tokens=None) -> (scores,
+    info)`` runs on the GPU, one call at a time, and its tokenizer methods size cards before the gate (card
+    requests pass the plan's ``pre`` and ``doc_tokens``, so nothing is encoded in the gate). A bare
+    ``score(window, docs)`` callable still serves requests without cards; it answers card-bearing requests
+    with 501.
+    """
+    score = scorer.score if callable(getattr(scorer, "score", None)) else scorer
+    cards_supported = _card_scorer(scorer)
     gate = _PriorityGate()
     selector = prefilter.Prefilter()
     top_k = variant.prefilter_top_k if prefilter_top_k is None else max(0, int(prefilter_top_k))
@@ -289,15 +329,29 @@ def make_server(host: str, port: int, variant: Variant, score,
                 m = req["moment"]
                 kind = m.get("kind") or "user_message"
                 text = W.window(req["items"], kind, m.get("call"), m.get("output"))
+            except routing.Rejected as exc:  # a card request: the body names the entry
+                return self.reply(400, exc.body)
             except Exception as exc:  # any input the window cannot be built from is the caller's error
                 return self.reply(400, {"error": f"{type(exc).__name__}: {exc}"})
 
             entries = req["entries"]
-            all_docs = [e["doc"] for e in entries]
-            effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
-            pinned = {i for i, e in enumerate(entries) if e.get("pinned")}
-            selected_idx = selector.select(text, all_docs, top_k=effective_top_k, pinned=pinned)
-            selected_docs = [all_docs[i] for i in selected_idx]
+            plan = None
+            if routing.carries_card(entries):
+                if not cards_supported:
+                    return self.reply(501, {"error": "card_unsupported"})
+                try:  # parse_request already ran routing.validate: no tokenizer call before it
+                    plan = routing.plan(entries, text, scorer)
+                except routing.Rejected as exc:
+                    return self.reply(400, exc.body)
+                except Exception as exc:  # a tokenizer failure answers, never drops the call
+                    return self.reply(500, {"error": type(exc).__name__})
+                selected_idx, selected_docs = plan.selected, plan.docs
+            else:
+                all_docs = [e["doc"] for e in entries]
+                effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
+                pinned = {i for i, e in enumerate(entries) if e.get("pinned")}
+                selected_idx = selector.select(text, all_docs, top_k=effective_top_k, pinned=pinned)
+                selected_docs = [all_docs[i] for i in selected_idx]
 
             deadline_at = arrived + req["deadline_ms"] / 1000.0
             disconnected = lambda: _client_disconnected(self.connection)
@@ -317,7 +371,10 @@ def make_server(host: str, port: int, variant: Variant, score,
                     return
                 t = time.monotonic()
                 try:
-                    sel_scores, info = score(text, selected_docs)
+                    if plan is None:
+                        sel_scores, info = score(text, selected_docs)
+                    else:
+                        sel_scores, info = score(text, selected_docs, pre=plan.pre, doc_tokens=plan.doc_tokens)
                 except ValueError as exc:
                     self.reply(400, {"error": str(exc)})
                     return
@@ -331,11 +388,17 @@ def make_server(host: str, port: int, variant: Variant, score,
             full_scores = [pruned_score] * len(entries)
             for idx, s in zip(selected_idx, sel_scores):
                 full_scores[idx] = s
-            self.reply(200, {"adapter": variant.id, "attention": variant.attention, "threshold": variant.threshold,
-                             "scored_ids": [entries[i]["id"] for i in selected_idx],
-                             "scores": {e["id"]: s for e, s in zip(entries, full_scores)},
-                             "ms": round(ms, 1), "queue_ms": round(waited * 1000, 1), "window_chars": len(text),
-                             "entries_total": len(entries), "entries_scored": len(selected_idx), **info})
+            out = {"adapter": variant.id, "attention": variant.attention, "threshold": variant.threshold,
+                   "scored_ids": [entries[i]["id"] for i in selected_idx],
+                   "scores": {e["id"]: s for e, s in zip(entries, full_scores)},
+                   "ms": round(ms, 1), "queue_ms": round(waited * 1000, 1), "window_chars": len(text),
+                   "entries_total": len(entries), "entries_scored": len(selected_idx), **info}
+            if plan is not None:
+                instruction = getattr(scorer, "instruction", None)
+                if not isinstance(instruction, str):
+                    instruction = variant.spec.get("instruction")
+                out.update(plan.reply_fields(instruction))
+            self.reply(200, out)
 
         def log_message(self, *args):  # no access log: windows and moments stay off this host's disk
             pass
@@ -387,7 +450,7 @@ def serve(config_path: Path) -> int:
                     attention=variant.attention)
     loaded = time.time() - t0
     _warmup(scorer, variant)
-    server = make_server(cfg["host"], int(cfg["port"]), variant, scorer.score)
+    server = make_server(cfg["host"], int(cfg["port"]), variant, scorer)
     print(json.dumps({"serving": variant.id, "attention": variant.attention, "threshold": variant.threshold,
                       "host": cfg["host"], "port": cfg["port"], "load_s": round(loaded, 1),
                       "warmup_s": round(time.time() - t0 - loaded, 1)}), flush=True)

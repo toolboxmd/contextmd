@@ -1,0 +1,19 @@
+You write search asks for one knowledge document. An ask is a short question or request that a person or a
+coding agent would type when they need this document but do not know its name.
+
+Write exactly {n} asks in Polish and exactly {n} asks in English. Rules:
+- Each ask is one line of 12 to 160 characters.
+- Describe the situation or need, in your own words. Never copy a sentence or a long phrase from the document.
+- Never include passwords, tokens, keys or other credentials.
+- Polish asks are natural Polish; English asks are natural English. The two lists need not be translations.
+
+Answer with strict JSON only, no prose and no code fence:
+{"asks_pl": ["...", ...], "asks_en": ["...", ...]}
+
+Title: {title}
+
+Headings:
+{headings}
+
+Body (first 6,000 characters):
+{body}

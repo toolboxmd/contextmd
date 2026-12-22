@@ -411,6 +411,41 @@ The unit sets `TORCHINDUCTOR_CACHE_DIR` and `TORCHINDUCTOR_FX_GRAPH_CACHE=1`
 for restart reuse. The example config supplies the same defaults when
 running manually. Keep the cache private to the service user (mode `0700`).
 
+Requests whose entries carry a structured `card` take the V2 routing path
+(`contextmd/cue/routing.py`, [#106](https://github.com/toolboxmd/contextmd/issues/106)).
+The service is the only card renderer: it validates every entry, flattens and
+redacts each field, renders the `<card>`, shrinks it to at most 90 wrapped
+tokens and admits cards in the order received while the pack fits one
+12,288-token sequence. A card request needs `"prefilter_top_k": 0` as a
+literal integer (absent, `null` and `false` are refused there; without cards
+`null` still means 0). A card request it cannot serve gets one HTTP 400
+before the GPU gate. Wire errors come before any tokenization and name the
+entry (`entry` id and `index`, `entry` null when the entry has no text id),
+including the general entry rules such as a `doc` over 4,000 code points or
+a non-boolean `pinned`. An oversized fixed pack (prefix plus pinned entries)
+is refused before any card is built. Requests without cards are answered
+exactly as before, and `/health` is unchanged.
+
+The card reply adds `card_meta`, which covers every card in the request,
+admitted or not. `scored_ids` shows which entries were scored (pinned
+entries and admitted cards), and `cards_capped` counts only admitted cards
+that had to be shortened. A card request with no pinned entries and no
+admitted card answers 200 with `sequences: 0`, `entries_scored: 0` and
+`scored_ids: []` without running a forward pass.
+
+The asks sidecar (`~/.local/share/contextmd/knowledge-sidecar.sqlite`,
+`bin/contextmd-asks`) holds synthetic search asks per document version for
+Stage 1. `seed` imports the audited P2 seed as `seed_v1_audited`;
+`generate` writes `candidate` rows only, from a loopback model server;
+`export` writes a consistent `.backup` copy (`.new`) for sync. Sidecar files
+and exports are never committed to a repository. The generator endpoint is
+an `http` or `https` URL on `127.0.0.1`, `::1` or `localhost`, given as the
+server root or its `/v1` base (`http://127.0.0.1:8000/v1`). Requests never
+use a proxy and never follow a redirect. Replies must be strict JSON (no code
+fence). A document whose completion fails twice (refused output, timeout,
+transport error, non-text reply) is logged by path and skipped, and the run
+continues.
+
 | Canonical source | Deployed copy on bestia | Mode |
 | --- | --- | --- |
 | `bin/contextmd-cue`, `contextmd/` | `~/.local/share/contextmd-cue/app/` | files `0644`, launcher `0755` |
