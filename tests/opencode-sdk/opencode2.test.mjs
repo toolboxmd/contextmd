@@ -127,9 +127,12 @@ test("an ambiguous save retries the same id; a pointer after compaction waits fo
   assert.equal(g.saved.length, 0);
 });
 
-test("a deny stops the call at its permission check and shows the rule at the next model call", async (t) => {
+test("a deny stops the call at its permission check with the rule text and leaves earlier messages unchanged", async (t) => {
   const f = await fixture(t, { reply: (raw) => raw.hook === "tool.execute.before" && raw.output.args.command === "deploy" ? { deny: RULE } : {} });
   await f.prompt();
+  const initial = await f.context([f.user("msg_user", "deploy it")]);
+  const before = JSON.stringify(initial);
+
   await f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "ses_a", agent: "build", messageID: "msg_a", id: "call_1", input: { command: "deploy" } });
   const pre = f.calls.find((c) => c.raw && c.raw.hook === "tool.execute.before");
   assert.deepEqual(pre.raw.input, { tool: "bash", sessionID: "ses_a", callID: "call_1" });
@@ -141,17 +144,72 @@ test("a deny stops the call at its permission check and shows the rule at the ne
   const check = { sessionID: "ses_a", action: "shell", resources: ["deploy"], source: { type: "tool", messageID: "msg_a", id: "call_1" }, effect: "allow" };
   await f.hooks["permission.evaluate"](check);
   assert.equal(check.effect, "deny");
-  assert.match(check.message, /stopped this call/);
-  assert.ok(!check.message.includes(RULE), "the rule goes to the user message, not the tool error");
+  assert.equal(check.message, RULE, "the rule goes directly into the permission deny message");
+  assert.ok(f.calls.some((c) => /^\/contextmd\/v1\/settle\//.test(c.path)), "the deny delivery is settled");
 
   const messages = await f.context([f.user("msg_user", "deploy it")]);
-  assert.deepEqual(messages[0].content.map((c) => c.text), ["deploy it", RULE]);
+  assert.equal(JSON.stringify(messages), before, "firing a deny mid-turn leaves earlier message bytes unchanged");
 
   // The retry is not denied again by the plugin.
-  const retry = { ...check, effect: "allow", source: { ...check.source, id: "call_2" } };
+  const retry = { ...check, effect: "allow", message: undefined, source: { ...check.source, id: "call_2" } };
   await f.hooks["tool.execute.before"]({ tool: "shell", sessionID: "ses_a", agent: "build", messageID: "msg_a", id: "call_2", input: { command: "ls" } });
   await f.hooks["permission.evaluate"](retry);
   assert.equal(retry.effect, "allow");
+});
+
+test("a mid-turn post-tool rule appends to the tool result and leaves earlier message bytes unchanged", async (t) => {
+  const f = await fixture(t, { reply: (raw) => raw.hook === "tool.execute.after" ? { context: RULE } : {} });
+  await f.prompt();
+  const initial = await f.context([f.user("msg_user", "run build")]);
+  const before = JSON.stringify(initial);
+
+  const afterEvent = {
+    tool: "shell",
+    sessionID: "ses_a",
+    agent: "build",
+    messageID: "msg_a",
+    id: "call_after_1",
+    status: "completed",
+    input: { command: "make" },
+    result: { output: { exitCode: 2, output: "boom" }, content: [{ type: "text", text: "boom" }], metadata: { exit: 2 } },
+  };
+  await f.hooks["tool.execute.after"](afterEvent);
+  assert.deepEqual(
+    afterEvent.result.content,
+    [{ type: "text", text: "boom" }, { type: "text", text: RULE }],
+    "post-tool rule is appended to the tool result content",
+  );
+  assert.ok(f.calls.some((c) => /^\/contextmd\/v1\/settle\//.test(c.path)), "the post-tool delivery is settled");
+
+  const later = await f.context([f.user("msg_user", "run build")]);
+  assert.equal(JSON.stringify(later), before, "firing a post-tool rule mid-turn leaves earlier message bytes unchanged");
+});
+
+test("a pre-tool rule whose tool skips permission.evaluate appends to the completed tool result", async (t) => {
+  const f = await fixture(t, { reply: (raw) => raw.hook === "tool.execute.before" ? { deny: RULE } : {} });
+  await f.prompt();
+  const initial = await f.context([f.user("msg_user", "read it")]);
+  const before = JSON.stringify(initial);
+
+  await f.hooks["tool.execute.before"]({ tool: "read", sessionID: "ses_a", agent: "build", messageID: "msg_a", id: "call_skip_1", input: { path: "a.txt" } });
+  const afterEvent = {
+    tool: "read",
+    sessionID: "ses_a",
+    agent: "build",
+    messageID: "msg_a",
+    id: "call_skip_1",
+    status: "completed",
+    input: { path: "a.txt" },
+    result: { content: [{ type: "text", text: "file body" }], metadata: { truncated: false } },
+  };
+  await f.hooks["tool.execute.after"](afterEvent);
+  const afterMoment = f.calls.find((c) => c.raw && c.raw.hook === "tool.execute.after");
+  assert.equal(afterMoment.raw.output.output, "file body", "execute.after moment forwards original tool output");
+  assert.deepEqual(afterEvent.result.content, [{ type: "text", text: "file body" }, { type: "text", text: RULE }]);
+  assert.ok(f.calls.some((c) => /^\/contextmd\/v1\/settle\//.test(c.path)));
+
+  const later = await f.context([f.user("msg_user", "read it")]);
+  assert.equal(JSON.stringify(later), before, "earlier message bytes remain unchanged");
 });
 
 test("a new user message before the permission check releases the rule and lets the call run", async (t) => {
