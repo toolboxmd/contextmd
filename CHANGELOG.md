@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.1] - 2026-12-23
+
+### Changed
+
+- Deliver OpenCode 2.x tool-hook rules through tool results and permission errors instead of patching earlier user messages (#117)
+
 ## [1.10.0] - 2026-12-22
 
 ### Added

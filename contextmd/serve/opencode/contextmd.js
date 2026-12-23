@@ -373,6 +373,13 @@ function pushText(message, text) {
   message.content.push({ type: "text", text });
 }
 
+function appendToolText(input, text) {
+  const result = input.result || {};
+  const content = Array.isArray(result.content) ? [...result.content] : [];
+  content.push({ type: "text", text });
+  input.result = { ...result, content };
+}
+
 /** Saved pointer messages in a 2.x request: user messages whose stored metadata carries the mark. */
 const ownedMessages = (messages) => messages.filter((m) => m.role === "user"
   && validMark(m.metadata && m.metadata.contextmd) && textOf(m).length > 0);
@@ -383,9 +390,13 @@ const ownedMessages = (messages) => messages.filter((m) => m.role === "user"
  *   messages transform and runs before every model call.
  * - `tool.hook("execute.before")` sends the pre-tool moment, but a throw there does
  *   not stop the call. A deny stops it from `permission.hook("evaluate")`, which
- *   runs after it for the same call id; its message reaches the model as the tool
- *   error. A tool that skips the permission check runs; its rule still shows at the
- *   next model call.
+ *   runs after it for the same call id and carries the rule text directly in its
+ *   error message (stored once in session history, leaving earlier messages unchanged).
+ *   A tool that skips the permission check gets its pre-tool rule appended to its
+ *   completed tool result in `tool.hook("execute.after")`.
+ * - `tool.hook("execute.after")` appends any post-tool rule text directly to
+ *   `input.result.content`, which OpenCode 2.x persists in session history at the
+ *   end of the conversation instead of mutating earlier user messages.
  * - The pointer is a stored synthetic message (`session.synthetic`) instead of a
  *   patched part, saved from the prompt hook: it then lands before the user's
  *   message. Saved during a model call it would wake the session for another call
@@ -397,9 +408,17 @@ const ownedMessages = (messages) => messages.filter((m) => m.role === "user"
 async function setup(ctx) {
   const directory = (ctx.location && ctx.location.directory) || process.cwd();
   const session = ctx.session;
-  // Calls whose pre-tool moment returned a deny, waiting for their permission check, with
-  // the turn whose user message carries the rule.
+  // Calls whose pre-tool moment returned a deny, waiting for their permission check
+  // (or execute.after if the tool skips permission evaluation).
   const denied = new Map();
+
+  async function dropDenied(sessionID) {
+    for (const [callID, item] of denied) {
+      if (item.sessionID !== sessionID) continue;
+      denied.delete(callID);
+      await item.release();
+    }
+  }
 
   async function save(sessionID, held, delivery) {
     try {
@@ -460,6 +479,7 @@ async function setup(ctx) {
     const turn = (turns.get(id) || 0) + 1;
     turns.set(id, turn);
     await drop(id);
+    await dropDenied(id);
     const old = pointer.get(id);
     if (old && old.next) await finishHeld(id, old, old.next.action, old.next.reason);
     else if (old && old.attempts === 0) await releaseHeld(id, old, "turn_ended");
@@ -493,24 +513,37 @@ async function setup(ctx) {
       if (got && got.reply) await got.release();
       return;
     }
-    queue(input.sessionID, turn, text, got.settle, got.release);
-    denied.set(input.id, { sessionID: input.sessionID, turn });
+    denied.set(input.id, {
+      sessionID: input.sessionID,
+      turn,
+      text,
+      settle: got.settle,
+      release: got.release,
+    });
   });
 
-  await ctx.permission.hook("evaluate", (input) => {
+  await ctx.permission.hook("evaluate", async (input) => {
     const call = input.source && input.source.type === "tool" ? input.source.id : undefined;
     const deny = call && denied.get(call);
     if (!deny) return;
     denied.delete(call);
     // A new user message since dropped the rule; a stop without it must not happen.
-    if ((turns.get(deny.sessionID) || 0) !== deny.turn) return;
+    if ((turns.get(deny.sessionID) || 0) !== deny.turn || endpoint() === null) {
+      await deny.release();
+      return;
+    }
+    if (await deny.settle() === "refused") return;
     input.effect = "deny";
-    input.message = STOPPED;
+    input.message = deny.text;
   });
 
   await ctx.tool.hook("execute.after", async (input) => {
+    const pendingDeny = denied.get(input.id);
     denied.delete(input.id);
-    if (input.status !== "completed") return;
+    if (input.status !== "completed") {
+      if (pendingDeny) await pendingDeny.release();
+      return;
+    }
     const turn = turns.get(input.sessionID) || 0;
     const call = v1Call(input.tool, input.input);
     const result = input.result || {};
@@ -527,9 +560,20 @@ async function setup(ctx) {
       input: { tool: call.tool, sessionID: input.sessionID, callID: input.id, args: call.args },
       output: { metadata: { exit, truncated }, output: out.slice(-MAX_OUTPUT) },
     });
+    // A tool that skipped permission.evaluate still gets its pre-tool rule in its result.
+    if (pendingDeny) {
+      if ((turns.get(pendingDeny.sessionID) || 0) !== pendingDeny.turn || endpoint() === null) {
+        await pendingDeny.release();
+      } else if (await pendingDeny.settle() !== "refused") {
+        appendToolText(input, pendingDeny.text);
+      }
+    }
     const text = got && got.reply && got.reply.context;
-    if (text) queue(input.sessionID, turn, text, got.settle, got.release);
-    else if (got && got.reply) await got.release();
+    if (!text || (turns.get(input.sessionID) || 0) !== turn || endpoint() === null) {
+      if (got && got.reply) await got.release();
+      return;
+    }
+    if (await got.settle() !== "refused") appendToolText(input, text);
   });
 
   const events = ctx.event.subscribe({ types: ["session.compaction.ended"] })[Symbol.asyncIterator]();
