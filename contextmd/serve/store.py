@@ -17,7 +17,7 @@ from .keys import Keys, glob_regex, normalize_error
 
 MAX_ENTRY_BYTES = 1800
 MAX_ID_CHARS = 120
-KEY_FIELDS = ('command', 'path', 'error')
+KEY_FIELDS = ('command', 'path', 'write-path', 'error')
 FIELDS = ('id', *KEY_FIELDS, 'must-know-before', 'name', 'applies', 'target')
 CONTROL = re.compile(r'[\x00-\x08\x0a-\x1f\x7f-\x9f]')
 PLAIN_INVALID = re.compile(r'[\ufeff\ufffe\uffff]')
@@ -41,6 +41,7 @@ class Entry:
     target: str | None = None
     commands: list[list[str]] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
+    write_paths: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     long: bool = False
     legacy: str | None = None
@@ -53,6 +54,11 @@ class Entry:
             rx = glob_regex(pattern)
             if any(rx.match(p) for p in keys.paths):
                 return 'path:' + pattern
+        if keys.is_write:
+            for pattern in self.write_paths:
+                rx = glob_regex(pattern)
+                if any(rx.match(p) for p in keys.paths):
+                    return 'write-path:' + pattern
         if keys.error:
             for sig in self.errors:
                 if sig in keys.error:
@@ -97,7 +103,8 @@ class Parsed:
             return v if isinstance(v, list) else [v]
         exact = Entry(**common, must_know_before=f.get('must-know-before', False),
                       commands=[re.split(r'[ \t]+', c.strip(' \t')) for c in values('command')],
-                      paths=values('path'), errors=[normalize_error(e) for e in values('error')]) if any(k in f for k in KEY_FIELDS) else None
+                      paths=values('path'), write_paths=values('write-path'),
+                      errors=[normalize_error(e) for e in values('error')]) if any(k in f for k in KEY_FIELDS) else None
         cue = CueEntry(**common, name=f['name'], applies=f['applies']) if 'name' in f else None
         return exact, cue
 
@@ -270,7 +277,7 @@ def _strict(path, raw, tolerant):
         raise EntryError('empty_body', 'empty body')
     exact, cue = any(k in fields for k in KEY_FIELDS), any(k in fields for k in ('name', 'applies'))
     if not exact and not cue:
-        raise EntryError('no_matcher', 'no command, path or error key or Cue fields')
+        raise EntryError('no_matcher', 'no command, path, write-path or error key or Cue fields')
     if cue and not all(k in fields for k in ('name', 'applies')):
         missing = 'name' if 'name' not in fields else 'applies'
         raise EntryError('cue_incomplete', f'no {missing}')
@@ -304,7 +311,7 @@ def _target(value: str, path: Path) -> str:
 def parse(path: Path, raw: bytes | None = None) -> Entry:
     entry, _ = parse_file(path, raw).views()
     if entry is None:
-        raise EntryError('no_matcher', 'no command, path or error key')
+        raise EntryError('no_matcher', 'no command, path, write-path or error key')
     return entry
 
 

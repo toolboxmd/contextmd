@@ -487,7 +487,7 @@ class StoreTest(unittest.TestCase):
             st = store.load([d])
             self.assertEqual([e.id for e in st.entries], ["big", "good"])
             self.assertTrue(st.entries[0].long)
-            self.assertIn("no command, path or error key", st.errors[0])
+            self.assertIn("no command, path, write-path or error key", st.errors[0])
 
     def test_long_entry_id_is_rejected(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1409,6 +1409,176 @@ class HookScriptTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class WritePathTest(unittest.TestCase):
+    """Parity tests for write-path exact keys (Chromeria #1531 / commit 53d8016)."""
+
+    def _setup_workspace(self, tmpdir: str):
+        root = Path(tmpdir)
+        keys_dir = root / "keys"
+        ws = root / "ws"
+        keys_dir.mkdir()
+        (ws / ".git").mkdir(parents=True)
+        entry(keys_dir, "edit-skill", "Read SKILL rules before editing.",
+              write_path="**/SKILL.md", must_know_before="true")
+        entry(keys_dir, "read-sensitive-db", "Open chromeria-v2.sqlite read-only.",
+              path="**/chromeria-v2.sqlite", must_know_before="true")
+        st = store.load([str(keys_dir)])
+        self.assertEqual(st.errors, [])
+        by_id = {e.id: e for e in st.entries}
+        return ws, by_id["edit-skill"], by_id["read-sensitive-db"]
+
+    def test_store_parses_write_path_single_and_list_and_rejects_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            entry(d, "single", "Edit rule.", write_path="**/SKILL.md", must_know_before="true")
+            entry(d, "list", "Multi edit rule.", write_path='["**/AGENTS.md", "**/CLAUDE.md"]',
+                  must_know_before="true")
+            entry(d, "empty", "Bad.", write_path="")
+            st = store.load([d])
+            self.assertEqual(
+                [(e.id, e.write_paths, e.must_know_before) for e in st.entries],
+                [
+                    ("list", ["**/AGENTS.md", "**/CLAUDE.md"], True),
+                    ("single", ["**/SKILL.md"], True),
+                ],
+            )
+            self.assertEqual(len(st.errors), 1)
+            self.assertIn("empty field value", st.errors[0])
+
+    def test_write_path_matches_dedicated_write_tools_and_never_read_tools(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws, skill_rule, _ = self._setup_workspace(d)
+            skill_file = str(ws / "skills" / "ops" / "SKILL.md")
+
+            write_cases = [
+                ("Edit", {"file_path": skill_file}),
+                ("Write", {"file_path": skill_file}),
+                ("MultiEdit", {"file_path": skill_file}),
+                ("NotebookEdit", {"notebook_path": skill_file}),
+                ("search_replace", {"file_path": skill_file}),
+                ("write", {"file_path": skill_file}),
+                ("edit_file", {"target_file": skill_file}),
+                ("write_file", {"path": skill_file}),
+                ("apply_patch", {"command": f"*** Begin Patch\n*** Update File: {skill_file}\n*** End Patch"}),
+                (
+                    "apply_patch",
+                    {"command": f"*** Begin Patch\n*** Update File: other.md\n*** Move to: {skill_file}\n*** End Patch"},
+                ),
+                ("apply_patch", {"patchText": f"*** Begin Patch\n*** Add File: {skill_file}\n*** End Patch"}),
+                ("patch", {"patchText": f"*** Begin Patch\n*** Update File: {skill_file}\n*** End Patch"}),
+                ("edit", {"filePath": skill_file}),
+                ("write", {"filePath": skill_file}),
+            ]
+            for tool, tool_input in write_cases:
+                with self.subTest(tool=tool, tool_input=tool_input):
+                    extracted = keys.extract(tool, tool_input, str(ws))
+                    self.assertTrue(extracted.is_write)
+                    self.assertEqual(skill_rule.matches(extracted), "write-path:**/SKILL.md")
+
+            read_cases = [
+                ("Read", {"file_path": skill_file}),
+                ("Grep", {"path": skill_file, "pattern": "foo"}),
+                ("Glob", {"path": skill_file, "pattern": "*.md"}),
+                ("LS", {"path": skill_file}),
+                ("read_file", {"target_file": skill_file}),
+                ("read", {"filePath": skill_file}),
+            ]
+            for tool, tool_input in read_cases:
+                with self.subTest(tool=tool, tool_input=tool_input):
+                    extracted = keys.extract(tool, tool_input, str(ws))
+                    self.assertFalse(extracted.is_write)
+                    self.assertIsNone(skill_rule.matches(extracted))
+
+    def test_write_path_matches_shell_commands_only_with_write_intent(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws, skill_rule, _ = self._setup_workspace(d)
+            skill_file = str(ws / "skills" / "ops" / "SKILL.md")
+
+            write_commands = [
+                f'echo "x" > {skill_file}',
+                f'echo "x" >> {skill_file}',
+                f'printf "x" >| {skill_file}',
+                f"cat > {skill_file} <<'EOF'\nhello\nEOF",
+                f'echo "x" | tee {skill_file}',
+                f"sed -i '' 's/a/b/' {skill_file}",
+                f"sed 's/a/b/' -i {skill_file}",
+                f"sed --in-place 's/a/b/' {skill_file}",
+                f"perl -pi -e 's/a/b/' {skill_file}",
+                f"perl -0pi -e 's/a/b/' {skill_file}",
+                f"mv {skill_file}.tmp {skill_file}",
+                f"cp a.md {skill_file}",
+                f"rm -f {skill_file}",
+                f"touch {skill_file}",
+                f"install -m 644 a.md {skill_file}",
+                f"chmod 644 {skill_file}",
+                f"python3 -c \"from pathlib import Path; Path('{skill_file}').write_text('x')\"",
+                f"python3 -c \"open('{skill_file}', 'w').write('x')\"",
+                f"node -e \"require('fs').writeFileSync('{skill_file}', 'x')\"",
+                f'bash -c "echo x > {skill_file}"',
+            ]
+            for command in write_commands:
+                with self.subTest(command=command):
+                    extracted = keys.extract("Bash", {"command": command}, str(ws))
+                    self.assertTrue(extracted.is_write, command)
+                    self.assertEqual(skill_rule.matches(extracted), "write-path:**/SKILL.md", command)
+
+            # Shell tools named exec / bash / cmd field also work identically.
+            self.assertEqual(
+                skill_rule.matches(keys.extract("exec", {"cmd": f"touch {skill_file}"}, str(ws))),
+                "write-path:**/SKILL.md",
+            )
+            self.assertIsNone(
+                skill_rule.matches(keys.extract("exec", {"cmd": f"cat {skill_file}"}, str(ws))),
+            )
+
+            readonly_commands = [
+                f"cat {skill_file}",
+                f"cat {skill_file} 2>/dev/null",
+                f"cat {skill_file} 2>&1 | head -n 20",
+                f"ls -la {skill_file}",
+                f"head -n 50 {skill_file}",
+                f"tail -n 20 {skill_file}",
+                f"wc -l {skill_file}",
+                f'rg "foo" {skill_file}',
+                f"rg rm {skill_file}",
+                f"rg '<details>' {skill_file}",
+                f'rg -n "cp|mv|rm" {skill_file}',
+                f'grep -n "bar" {skill_file}',
+                f"grep -n '=>' {skill_file}",
+                f'grep -nE "setup|install" {skill_file}',
+                f"awk 'NR>=10&&NR<=20' {skill_file}",
+                f"sed -n '1,20p' {skill_file}",
+                f"perl -ne 'print' {skill_file}",
+                f"git diff {skill_file}",
+                f"git status {skill_file}",
+                f"git log -p {skill_file}",
+                "git show HEAD:skills/ops/SKILL.md",
+                f"pytest {skill_file}",
+                f"vp test run {skill_file}",
+                f"python3 -c \"print(open('{skill_file}').read())\"",
+                f"node -e \"console.log(require('fs').readFileSync('{skill_file}', 'utf8'))\"",
+            ]
+            for command in readonly_commands:
+                with self.subTest(command=command):
+                    extracted = keys.extract("Bash", {"command": command}, str(ws))
+                    self.assertFalse(extracted.is_write, command)
+                    self.assertIsNone(skill_rule.matches(extracted), command)
+
+    def test_preserves_existing_path_behavior_on_both_reads_and_writes(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws, _, db_rule = self._setup_workspace(d)
+            db_file = str(ws / "userdata" / "chromeria-v2.sqlite")
+            for tool, tool_input in [
+                ("Read", {"file_path": db_file}),
+                ("Edit", {"file_path": db_file}),
+                ("Bash", {"command": f"cat {db_file}"}),
+                ("Bash", {"command": f"sqlite3 -readonly {db_file} .tables"}),
+                ("Bash", {"command": f"rm {db_file}"}),
+            ]:
+                with self.subTest(tool=tool, tool_input=tool_input):
+                    extracted = keys.extract(tool, tool_input, str(ws))
+                    self.assertEqual(db_rule.matches(extracted), "path:**/chromeria-v2.sqlite")
 
 
 if __name__ == "__main__":
