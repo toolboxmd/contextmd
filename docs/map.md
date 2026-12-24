@@ -74,8 +74,8 @@ flowchart TB
     subgraph L4["4 Matched serving"]
         M["Moment: user message, tool call or error"]
         %% M: #3
-        EK["Exact keys: command / path / error, can block the call"]
-        %% EK: #3 #11
+        EK["Exact keys: command / path / write-path / error, can block the call"]
+        %% EK: #3 #11 #119
         RL["Search: BM25 and vectors over cards"]
         %% RL: #14
         CU["Cue: trained model reads situation text with SDPA or FlexAttention"]

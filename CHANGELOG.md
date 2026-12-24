@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.0] - 2026-12-24
+
+### Added
+
+- Add write-path exact-key support in parity with Chromeria #1531 (#119)
+
 ## [1.10.1] - 2026-12-23
 
 ### Changed
