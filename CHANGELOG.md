@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.1] - 2026-12-25
+
+### Changed
+
+- Scope write-path shell matching to written segments and redirect targets in parity with Chromeria #1546, and document write-path (#121)
+
 ## [1.11.0] - 2026-12-24
 
 ### Added

@@ -77,7 +77,7 @@ SHELL_WRITE_COMMANDS = {
     "ex",
     "sponge",
 }
-SHELL_KEYWORDS = {"then", "do", "else", "elif", "!"}
+SHELL_KEYWORDS = {"then", "do", "else", "elif", "!", "{"}
 SHELL_WRAPPERS: dict[str, set[str]] = {
     "env": {"-u", "-C", "-S"},
     "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t"},
@@ -88,8 +88,46 @@ SHELL_WRAPPERS: dict[str, set[str]] = {
     "timeout": {"-k", "-s", "--kill-after", "--signal"},
     "xargs": {"-I", "-L", "-n", "-P", "-d", "-E", "-s"},
 }
+DEST_ONLY_VALUE_FLAGS: dict[str, set[str]] = {
+    "cp": {"-S", "--suffix"},
+    "install": {
+        "-g",
+        "--group",
+        "-m",
+        "--mode",
+        "-o",
+        "--owner",
+        "-S",
+        "--suffix",
+        "-Z",
+        "--context",
+    },
+    "ln": {"-S", "--suffix"},
+    "rsync": {
+        "-e",
+        "--rsh",
+        "--exclude",
+        "--include",
+        "--exclude-from",
+        "--include-from",
+        "--files-from",
+        "--filter",
+        "-f",
+        "--compare-dest",
+        "--copy-dest",
+        "--link-dest",
+        "--backup-dir",
+        "--suffix",
+        "--bwlimit",
+        "--chmod",
+        "--chown",
+        "--log-file",
+        "--temp-dir",
+        "-T",
+    },
+}
 GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree"}
-GIT_WRITE_SUBCOMMANDS = {"apply", "mv", "rm"}
+GIT_WRITE_SUBCOMMANDS = {"apply", "mv", "rm", "restore"}
 PYTHON_WRITE_PATTERN = re.compile(
     r"\.write_(?:text|bytes)\b"
     r"|\.write(?:lines)?\s*\("
@@ -104,6 +142,14 @@ NODE_WRITE_PATTERN = re.compile(
     r"|\bfs\.promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile|truncate|chmod|mkdir)\b"
     r"|\bBun\.write\b"
     r"|\bDeno\.write(?:Text|File)"
+)
+RUBY_WRITE_PATTERN = re.compile(
+    r"\bFile\.(?:write|open|delete|unlink|rename|truncate|chmod)\b"
+    r"|\bFileUtils\.(?:rm|mv|cp|touch|mkdir)"
+)
+PERL_WRITE_PATTERN = re.compile(
+    r"\bopen\s*\([^)]*,\s*['\"]\+?>>?['\"]"
+    r"|\b(?:unlink|rename|chmod|truncate)\b"
 )
 APPLY_PATCH_TARGET = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", re.MULTILINE)
 # Chromeria's Matcher.ts uses the same ASCII whitespace set.
@@ -121,6 +167,7 @@ class Unsupported(ValueError):
 class Keys:
     words: list[str] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
+    write_paths: list[str] = field(default_factory=list)
     is_write: bool = False
     error: str | None = None
 
@@ -329,6 +376,58 @@ def _basename(word: str) -> str:
     return word.rsplit("/", 1)[-1]
 
 
+def _push_unique(target: list[str], items: list[str]) -> None:
+    for item in items:
+        if item != "" and item not in target:
+            target.append(item)
+
+
+def _redirect_path(target: str) -> list[str]:
+    shaped = shell_paths([target])
+    if shaped:
+        return shaped
+    if target != "" and "://" not in target and not target.startswith("-") and not target.startswith("$"):
+        return [target]
+    return []
+
+
+def _destination_operands(args: list[str], value_flags: set[str]) -> list[str]:
+    operands: list[str] = []
+    target_dir: str | None = None
+    after_double_dash = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            i += 1
+            continue
+        if not after_double_dash and arg.startswith("-"):
+            if arg in ("-t", "--target-directory"):
+                if i + 1 < len(args):
+                    target_dir = args[i + 1]
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if arg.startswith("--target-directory="):
+                target_dir = arg[len("--target-directory="):]
+                i += 1
+                continue
+            if arg in value_flags and i + 1 < len(args):
+                i += 2
+                continue
+            i += 1
+            continue
+        operands.append(arg)
+        i += 1
+    if target_dir is not None:
+        return [target_dir]
+    if len(operands) >= 2:
+        return [operands[-1]]
+    return operands
+
+
 def _has_in_place_flag(args: list[str], script_flags: set[str]) -> bool:
     i = 0
     while i < len(args):
@@ -344,7 +443,7 @@ def _has_in_place_flag(args: list[str], script_flags: set[str]) -> bool:
     return False
 
 
-def _segment_has_write_intent(tokens: list[str], raw_command: str) -> bool:
+def _segment_write_info(tokens: list[str], heredoc_bodies: list[str]) -> tuple[bool, list[str]]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -372,15 +471,29 @@ def _segment_has_write_intent(tokens: list[str], raw_command: str) -> bool:
             continue
         break
     if i >= len(tokens):
-        return False
+        return False, []
     cmd = _basename(tokens[i])
     args = tokens[i + 1:]
+    if cmd == "dd":
+        outputs: list[str] = []
+        for arg in args:
+            if arg.startswith("of="):
+                _push_unique(outputs, _redirect_path(arg[3:]))
+        return (True, outputs) if outputs else (False, [])
+    dest_flags = DEST_ONLY_VALUE_FLAGS.get(cmd)
+    if dest_flags is not None:
+        return True, shell_paths(_destination_operands(args, dest_flags))
     if cmd in SHELL_WRITE_COMMANDS:
-        return True
+        return True, shell_paths(args)
     if cmd == "sed" and _has_in_place_flag(args, {"-e", "-f"}):
-        return True
-    if cmd in ("perl", "ruby") and _has_in_place_flag(args, {"-e", "-E"}):
-        return True
+        return True, shell_paths(args)
+    if cmd in ("perl", "ruby"):
+        if _has_in_place_flag(args, {"-e", "-E"}):
+            return True, shell_paths(args)
+        segment_text = "\n".join([*args, *heredoc_bodies])
+        pattern = RUBY_WRITE_PATTERN if cmd == "ruby" else PERL_WRITE_PATTERN
+        if pattern.search(segment_text):
+            return True, shell_paths(words(segment_text))
     if cmd == "git":
         j = 0
         while j < len(args) and args[j].startswith("-"):
@@ -388,42 +501,67 @@ def _segment_has_write_intent(tokens: list[str], raw_command: str) -> bool:
             j += 1
             if flag in GIT_VALUE_FLAGS and j < len(args):
                 j += 1
-        if j < len(args) and args[j] in GIT_WRITE_SUBCOMMANDS:
-            return True
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", cmd) and PYTHON_WRITE_PATTERN.search(raw_command):
-        return True
-    if cmd in ("node", "bun", "deno") and NODE_WRITE_PATTERN.search(raw_command):
-        return True
-    return False
+        sub = args[j] if j < len(args) else None
+        if sub is not None and sub in GIT_WRITE_SUBCOMMANDS:
+            return True, shell_paths(args[j + 1:])
+        if sub == "checkout":
+            try:
+                dash_dash = args.index("--", j + 1)
+            except ValueError:
+                dash_dash = -1
+            if dash_dash >= 0:
+                return True, shell_paths(args[dash_dash + 1:])
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", cmd):
+        segment_text = "\n".join([*args, *heredoc_bodies])
+        if PYTHON_WRITE_PATTERN.search(segment_text):
+            return True, shell_paths(words(segment_text))
+    if cmd in ("node", "bun", "deno"):
+        segment_text = "\n".join([*args, *heredoc_bodies])
+        if NODE_WRITE_PATTERN.search(segment_text):
+            return True, shell_paths(words(segment_text))
+    return False, []
 
 
-def has_shell_write_intent(command: str, raw_command: str | None = None) -> bool:
-    """Detect shell write intent using the same lexer as ``visible_command``, keeping quotes distinct from operators."""
+def collect_shell_writes(command: str) -> tuple[bool, list[str]]:
+    """Collect shell write intent and exact written paths using the same lexer as ``visible_command``."""
     text = command
-    raw = command if raw_command is None else raw_command
     i = 0
     shell = "none"
     pending_redir: str | None = None
+    has_write = False
+    write_paths: list[str] = []
     segment: list[str] = []
     heredocs: list[tuple[str, bool, bool]] = []
 
-    def flush_redir(target: str | None) -> bool:
-        nonlocal pending_redir
+    def merge_nested(nested: tuple[bool, list[str]]) -> None:
+        nonlocal has_write
+        nested_write, nested_paths = nested
+        if nested_write:
+            has_write = True
+        _push_unique(write_paths, nested_paths)
+
+    def flush_redir(target: str | None) -> None:
+        nonlocal pending_redir, has_write
         if pending_redir is None:
-            return False
+            return
         op, pending_redir = pending_redir, None
         if op == ">&" and target is not None and (target == "-" or re.fullmatch(r"\d+", target)):
-            return False
+            return
         if target == "/dev/null":
-            return False
-        return True
+            return
+        if target is not None and target != "":
+            has_write = True
+            _push_unique(write_paths, _redirect_path(target))
 
-    def flush_segment() -> bool:
+    def flush_segment(heredoc_bodies: list[str] | None = None) -> None:
+        nonlocal has_write
         if not segment:
-            return False
-        hit = _segment_has_write_intent(segment, raw)
+            return
+        is_write, paths = _segment_write_info(segment, heredoc_bodies or [])
         segment.clear()
-        return hit
+        if is_write:
+            has_write = True
+            _push_unique(write_paths, paths)
 
     while i < len(text):
         ch = text[i]
@@ -435,26 +573,28 @@ def has_shell_write_intent(command: str, raw_command: str | None = None) -> bool
             i = opening.end()
             continue
         if ch == "\n" and heredocs:
-            if flush_redir(None) or flush_segment():
-                return True
+            flush_redir(None)
             shell = "none"
             j = i + 1
+            bodies: list[str] = []
             for word, expands, strip_tabs in heredocs:
                 tabs = r"\t*" if strip_tabs else ""
                 end = re.compile(rf"(^|\n){tabs}{re.escape(word)}(?=\n|$)").search(text[j:])
                 body_end = j + end.start() if end else len(text)
+                body = text[j:body_end]
+                bodies.append(body)
                 if expands:
-                    for sub in _raw_substitutions(text[j:body_end]):
-                        if has_shell_write_intent(sub, sub):
-                            return True
+                    for sub in _raw_substitutions(body):
+                        merge_nested(collect_shell_writes(sub))
                 j = j + end.end() if end else len(text)
             heredocs = []
+            flush_segment(bodies)
             i = j
             continue
         if HAS_WHITESPACE.fullmatch(ch):
             if ch == "\n":
-                if flush_redir(None) or flush_segment():
-                    return True
+                flush_redir(None)
+                flush_segment()
                 shell = "none"
             i += 1
             continue
@@ -462,14 +602,13 @@ def has_shell_write_intent(command: str, raw_command: str | None = None) -> bool
             i += 1
             continue
         if ch in ";&|()":
-            if flush_redir(None) or flush_segment():
-                return True
+            flush_redir(None)
+            flush_segment()
             shell = "none"
             i += 1
             continue
         if redirection:
-            if flush_redir(None):
-                return True
+            flush_redir(None)
             op = redirection.group(1)
             if op in (">", ">>", ">|", "<>", ">&"):
                 pending_redir = op
@@ -477,17 +616,14 @@ def has_shell_write_intent(command: str, raw_command: str | None = None) -> bool
             continue
         value, _plain, quoted, _runs, raw_runs, end = _shell_word(text, i)
         for sub in raw_runs:
-            if has_shell_write_intent(sub, sub):
-                return True
+            merge_nested(collect_shell_writes(sub))
         if pending_redir is not None:
-            if flush_redir(value):
-                return True
+            flush_redir(value)
             i = end
             continue
         if shell == "script":
             shell = "none"
-            if has_shell_write_intent(value, value):
-                return True
+            merge_nested(collect_shell_writes(value))
             i = end
             continue
         if (not quoted or not HAS_WHITESPACE.search(value)) and _basename(value) in SHELLS:
@@ -496,7 +632,14 @@ def has_shell_write_intent(command: str, raw_command: str | None = None) -> bool
             shell = "script"
         segment.append(value)
         i = end
-    return flush_redir(None) or flush_segment()
+    flush_redir(None)
+    flush_segment()
+    return has_write, write_paths
+
+
+def has_shell_write_intent(command: str) -> bool:
+    """Return whether ``command`` has shell write intent."""
+    return collect_shell_writes(command)[0]
 
 
 def _apply_patch_paths(tool_input: dict) -> list[str]:
@@ -611,9 +754,11 @@ def extract(tool: str, tool_input, cwd: str | None, error: str | None = None) ->
             command = tool_input.get("cmd")
         if not isinstance(command, str):
             raise Unsupported(f"{tool}: no command")
+        is_write, raw_write_paths = collect_shell_writes(command)
         keys.words = words(visible_command(command))
         keys.paths = [repo_relative(os.path.expanduser(p), cwd) for p in shell_paths(words(command))]
-        keys.is_write = has_shell_write_intent(command)
+        keys.write_paths = [repo_relative(os.path.expanduser(p), cwd) for p in raw_write_paths]
+        keys.is_write = is_write
         return keys
     normalized_tool = tool.lower()
     field_paths = [
@@ -625,6 +770,7 @@ def extract(tool: str, tool_input, cwd: str | None, error: str | None = None) ->
     )
     keys.paths = [repo_relative(p, cwd) for p in raw_paths]
     keys.is_write = normalized_tool in WRITE_TOOLS
+    keys.write_paths = list(keys.paths) if keys.is_write else []
     if not keys.paths and keys.error is None:
         raise Unsupported(f"{tool}: no command or path")
     return keys

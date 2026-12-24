@@ -22,7 +22,7 @@ A non-Git project uses its registered directory. The hook's cwd does not
 choose the Library. Registered `exact_keys` and `cue` folders are also flat;
 subfolders and `README.md` are skipped.
 
-The header chooses exact-key serving (`command`, `path` or `error`), Cue
+The header chooses exact-key serving (`command`, `path`, `write-path` or `error`), Cue
 serving (`name` and `applies`), or both. The body holds the knowledge.
 `docs/`, `GLOSSARY.md` and ADRs stay where they are; `target` can reference
 one of those records, relative to the entry or with a leading `~/`.
@@ -89,6 +89,8 @@ Answer every prompt of the PR template before opening a PR.
   path (`/usr/bin/gh`).
 - `path` is a glob on the repository-relative path of a file tool (`**` spans
   directories).
+- `write-path` is a glob on the repository-relative path of a write tool or a
+  shell command's written targets (output redirects and write-command targets).
 - `error` matches a substring of the failure text or of the tool's output,
   compared lowercase with digits and whitespace collapsed. Output counts
   because agents often run `cmd; echo "exit=$?"`, so the call itself succeeds,

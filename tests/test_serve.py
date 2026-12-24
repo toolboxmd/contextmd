@@ -1412,7 +1412,7 @@ class HookScriptTest(unittest.TestCase):
 
 
 class WritePathTest(unittest.TestCase):
-    """Parity tests for write-path exact keys (Chromeria #1531 / commit 53d8016)."""
+    """Parity tests for write-path exact keys (Chromeria #1531 / #1546)."""
 
     def _setup_workspace(self, tmpdir: str):
         root = Path(tmpdir)
@@ -1422,12 +1422,14 @@ class WritePathTest(unittest.TestCase):
         (ws / ".git").mkdir(parents=True)
         entry(keys_dir, "edit-skill", "Read SKILL rules before editing.",
               write_path="**/SKILL.md", must_know_before="true")
+        entry(keys_dir, "edit-test", "Read test rules before editing tests.",
+              write_path="**/*.test.*", must_know_before="true")
         entry(keys_dir, "read-sensitive-db", "Open chromeria-v2.sqlite read-only.",
               path="**/chromeria-v2.sqlite", must_know_before="true")
         st = store.load([str(keys_dir)])
         self.assertEqual(st.errors, [])
         by_id = {e.id: e for e in st.entries}
-        return ws, by_id["edit-skill"], by_id["read-sensitive-db"]
+        return ws, by_id["edit-skill"], by_id["edit-test"], by_id["read-sensitive-db"]
 
     def test_store_parses_write_path_single_and_list_and_rejects_empty(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1448,7 +1450,7 @@ class WritePathTest(unittest.TestCase):
 
     def test_write_path_matches_dedicated_write_tools_and_never_read_tools(self):
         with tempfile.TemporaryDirectory() as d:
-            ws, skill_rule, _ = self._setup_workspace(d)
+            ws, skill_rule, _, _ = self._setup_workspace(d)
             skill_file = str(ws / "skills" / "ops" / "SKILL.md")
 
             write_cases = [
@@ -1492,7 +1494,7 @@ class WritePathTest(unittest.TestCase):
 
     def test_write_path_matches_shell_commands_only_with_write_intent(self):
         with tempfile.TemporaryDirectory() as d:
-            ws, skill_rule, _ = self._setup_workspace(d)
+            ws, skill_rule, _, _ = self._setup_workspace(d)
             skill_file = str(ws / "skills" / "ops" / "SKILL.md")
 
             write_commands = [
@@ -1565,9 +1567,66 @@ class WritePathTest(unittest.TestCase):
                     self.assertFalse(extracted.is_write, command)
                     self.assertIsNone(skill_rule.matches(extracted), command)
 
+    def test_scopes_shell_write_path_to_written_segments_and_redirect_targets(self):
+        # Exact parity with Chromeria commit 602a2a9122926a6034ea1abf2b5b681bf50688d6 (PR #1546).
+        with tempfile.TemporaryDirectory() as d:
+            ws, skill_rule, test_rule, db_rule = self._setup_workspace(d)
+            skill_file = str(ws / "skills" / "ops" / "SKILL.md")
+            test_file = str(ws / "tests" / "bar.test.ts")
+            db_file = str(ws / "userdata" / "chromeria-v2.sqlite")
+            entries = [skill_rule, test_rule, db_rule]
+
+            def matched_keys(command: str) -> list[str]:
+                extracted = keys.extract("Bash", {"command": command}, str(ws))
+                return [m for e in entries if (m := e.matches(extracted)) is not None]
+
+            # False positives fixed: read-only references paired with scratch writes/redirects
+            for command in [
+                f"cat {skill_file} > /tmp/x",
+                f"cat {skill_file}; echo x > /tmp/y",
+                f"rg foo {test_file} && rm -f /tmp/scratch.py",
+                f"diff {skill_file} other.md > /tmp/d.patch",
+                f"python3 -c \"print(open('{skill_file}').read())\" > /tmp/out.txt",
+                f"cat {skill_file} | tee /tmp/out.txt",
+                f"cp {skill_file} /tmp/backup.md",
+                f"dd if={skill_file} of=/tmp/out.bin",
+                f'bash -c "cat {skill_file} > /tmp/x"',
+                f"(cat {skill_file}) > /tmp/y",
+                f"python3 -c \"print(open('{skill_file}').read())\"; python3 -c \"open('/tmp/x', 'w').write('y')\"",
+            ]:
+                with self.subTest(non_write=command):
+                    self.assertEqual(matched_keys(command), [], command)
+
+            # Real writes still match: redirect targets, write-command targets, compound/nested scripts
+            for command in [
+                f"echo x > {skill_file}",
+                f"cat a > {skill_file}",
+                f"cat a >> {skill_file}",
+                f"sed -i '' 's/a/b/' {skill_file}",
+                f"perl -0pi -e 's/a/b/' {skill_file}",
+                f"rm {skill_file}",
+                f"mv /tmp/x {skill_file}",
+                f"mv {skill_file} /tmp/x",
+                f"cp /tmp/x {skill_file}",
+                f"tee {skill_file}",
+                f"dd if=/tmp/x of={skill_file}",
+                f"git restore {skill_file}",
+                f"git checkout -- {skill_file}",
+                f'bash -c "echo x > {skill_file}"',
+                f"python3 -c \"open('{skill_file}','w').write('x')\"",
+                f"python3 - <<'EOF'\nfrom pathlib import Path\nPath('{skill_file}').write_text('x')\nEOF",
+                f"cat a; echo x > {skill_file}",
+                f"{{ rm {skill_file}; }}",
+            ]:
+                with self.subTest(write=command):
+                    self.assertEqual(matched_keys(command), ["write-path:**/SKILL.md"], command)
+
+            # path: still matches a read path even when stdout is redirected elsewhere
+            self.assertEqual(matched_keys(f"cat {db_file} > /tmp/x"), ["path:**/chromeria-v2.sqlite"])
+
     def test_preserves_existing_path_behavior_on_both_reads_and_writes(self):
         with tempfile.TemporaryDirectory() as d:
-            ws, _, db_rule = self._setup_workspace(d)
+            ws, _, _, db_rule = self._setup_workspace(d)
             db_file = str(ws / "userdata" / "chromeria-v2.sqlite")
             for tool, tool_input in [
                 ("Read", {"file_path": db_file}),
