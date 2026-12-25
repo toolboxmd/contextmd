@@ -44,6 +44,8 @@ MIN_EVENTS, MIN_MOMENTS, MAX_RATE = 10, 100, 0.05
 FIRST_WINDOW = 24 * 3600
 STALE_HEARTBEAT = 120
 MAX_IDS = 10
+BLOAT_MIN_BYTES = 512 * 1024 * 1024
+BLOAT_MIN_RATE = 0.50
 CONTEXTMD, CHROMERIA = "toolboxmd/contextmd", "toolboxmd/chromeria"
 OWNERS = {
     **{f"moment/{s}": CONTEXTMD for s in ("bad_event", "bad_request", "oversize", "unauthorized", "bad_config")},
@@ -51,6 +53,7 @@ OWNERS = {
     **{f"candidate/{o}": CHROMERIA for o in FILED_OUTCOMES},
     "cue/timeout": CHROMERIA, "cue/lost": CHROMERIA, "cue/unavailable": CONTEXTMD, "cue/rejected": CONTEXTMD,
     "moment/unlogged": CONTEXTMD,
+    "database/bloat": CHROMERIA,
 }
 CONFIG = "~/.config/contextmd/health.json"
 STATE = "~/.local/state/contextmd/health.json"
@@ -76,6 +79,8 @@ class Result:
     findings: list[Finding] = field(default_factory=list)
     unreadable: str | None = None
     measures: list[str] = field(default_factory=list)  # the Cue and lost-call lines (#57)
+    db_bytes: int | None = None
+    db_freelist_bytes: int | None = None
 
 
 def utc(ts: float) -> str:
@@ -114,6 +119,9 @@ def measure(db_path: Path, start: float, end: float, expected: list[str], now: f
             outcomes = db.execute("""SELECT c.id, m.harness, c.outcome FROM candidates c JOIN moments m
                                      ON m.id = c.moment_id WHERE m.received_at >= ? AND m.received_at < ?""",
                                   (start, end)).fetchall()
+            page_count = db.execute("PRAGMA page_count").fetchone()[0]
+            freelist_count = db.execute("PRAGMA freelist_count").fetchone()[0]
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
         finally:
             db.close()
     except sqlite3.Error as exc:
@@ -121,6 +129,8 @@ def measure(db_path: Path, start: float, end: float, expected: list[str], now: f
         result.findings.append(Finding("database/unreadable", [{"error": "the serving log did not open"}]))
         return result
     result.heartbeat_age = None if beat is None else now - beat
+    result.db_bytes = page_count * page_size
+    result.db_freelist_bytes = freelist_count * page_size
     by_harness: dict[str, list] = defaultdict(list)
     for m in moments:
         by_harness[m[1] or "unknown"].append(m)
@@ -150,6 +160,12 @@ def measure(db_path: Path, start: float, end: float, expected: list[str], now: f
             hit = [c for c in out_by_harness[harness] if c[2] == outcome]
             filed.setdefault(f"candidate/{outcome}", Finding(f"candidate/{outcome}")).rows.append(
                 {"harness": harness, "count": count, "total": len(rows), "ids": [c[0] for c in hit[:MAX_IDS]]})
+    if result.db_bytes > BLOAT_MIN_BYTES and result.db_freelist_bytes / result.db_bytes > BLOAT_MIN_RATE:
+        filed["database/bloat"] = Finding("database/bloat", [{
+            "db_bytes": result.db_bytes,
+            "freelist_bytes": result.db_freelist_bytes,
+            "rate": result.db_freelist_bytes / result.db_bytes,
+        }])
     result.findings = [filed[k] for k in sorted(filed)]
     return result
 
@@ -160,6 +176,11 @@ def report(result: Result, expected: list[str], machine: str) -> str:
         return "\n".join(lines + [f"The serving log is unreadable: {result.unreadable}"])
     age = result.heartbeat_age
     lines.append("Heartbeat: none recorded" if age is None else f"Heartbeat: {int(age)} s old")
+    if result.db_bytes is not None and result.db_freelist_bytes is not None:
+        size_mib = result.db_bytes / (1024 * 1024)
+        freelist_pct = (result.db_freelist_bytes / result.db_bytes) if result.db_bytes else 0.0
+        pct_text = "0%" if result.db_freelist_bytes == 0 else f"{freelist_pct:.1%}"
+        lines.append(f"Database: {size_mib:.1f} MiB, freelist {pct_text}")
     stale = age is None or age > STALE_HEARTBEAT
     for harness, h in result.harnesses.items():
         if not h["moments"]:
@@ -184,6 +205,12 @@ def section(finding: Finding, result: Result, machine: str) -> str:
     lines = [f"## {utc(result.start)} to {utc(result.end)}, machine {machine}", ""]
     if finding.cls == "database/unreadable":
         lines.append("The serving log did not open read-only.")
+    elif finding.cls == "database/bloat":
+        r = finding.rows[0]
+        lines.append(
+            f"Serving log size: {r['db_bytes'] / (1024 * 1024):.1f} MiB; "
+            f"freelist: {r['freelist_bytes'] / (1024 * 1024):.1f} MiB ({r['rate']:.1%})."
+        )
     else:
         lines += ["| Harness | Count | Rate | Kinds |", "| --- | --- | --- | --- |"]
         for r in finding.rows:

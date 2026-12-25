@@ -257,8 +257,12 @@ class FlexTest(unittest.TestCase):
             scorer = qwen.Scorer("qwen3-4b", "judge", None, attention="flex", compile=True)
             t.compile.assert_called_once_with(mock.ANY, dynamic=True, fullgraph=True)
             model.set_attn_implementation.assert_called_once_with("flex_attention")
+            self.assertEqual(model.lm_head.weight.__getitem__.call_count, 1)
             scorer.packed([1, 2], ["a", "b"])
-            build.assert_called_once_with([-1, -1, 0, 0, 1, 1], 2, [3, 5])
+            scorer.packed([1, 2], ["a", "b"])
+            self.assertEqual(model.lm_head.weight.__getitem__.call_count, 1)
+            self.assertEqual(build.call_count, 2)
+            build.assert_called_with([-1, -1, 0, 0, 1, 1], 2, [3, 5])
             self.assertIs(model.model.call_args.kwargs["attention_mask"], build.return_value)
             t.full.assert_not_called()
 
@@ -298,12 +302,28 @@ class FlexTest(unittest.TestCase):
                 self.assertEqual(json.load(r)["attention"], "flex")
 
     def test_unit_cache_environment_wins(self):
-        env = {"TORCHINDUCTOR_CACHE_DIR": "/unit/cache", "TORCHINDUCTOR_FX_GRAPH_CACHE": "0"}
+        env = {"TORCHINDUCTOR_CACHE_DIR": "/unit/cache", "TORCHINDUCTOR_FX_GRAPH_CACHE": "0",
+               "TORCHINDUCTOR_COMPILE_THREADS": "2"}
         with mock.patch.dict(service.os.environ, env), mock.patch.object(qwen, "Scorer"), \
                 mock.patch.object(service, "make_server"):
             service.serve(BIN.parents[1] / "deploy/cue/service.example.json")
             for key, value in env.items():
                 self.assertEqual(service.os.environ[key], value)
+
+    def test_serve_defaults_compile_threads_and_shuts_down_compile_workers_after_warmup(self):
+        events = []
+        with mock.patch.dict(service.os.environ, {}, clear=True), \
+                mock.patch.object(qwen, "Scorer") as factory, \
+                mock.patch.object(qwen, "torch") as t, \
+                mock.patch.object(service, "make_server") as bind:
+            factory.return_value.score.side_effect = lambda *a: events.append("warmup")
+            t._inductor.async_compile.shutdown_compile_workers.side_effect = lambda: events.append("shutdown")
+            bind.side_effect = lambda *a, **kw: (events.append("bind"), mock.MagicMock())[1]
+            service.serve(BIN.parents[1] / "deploy/cue/service.example.json")
+            self.assertEqual(service.os.environ["TORCHINDUCTOR_COMPILE_THREADS"], "4")
+            t._inductor.async_compile.shutdown_compile_workers.assert_called_once()
+            self.assertEqual(events[-2:], ["shutdown", "bind"])
+            self.assertIn("warmup", events[:-2])
 
     def test_flex_warms_before_bind(self):
         config = json.loads((BIN.parents[1] / "deploy/cue/service.example.json").read_text())
@@ -437,6 +457,44 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(out["scores"]["1"], 0.0)
         entries[0]["pinned"] = "false"
         self.assertEqual(self.post(req)[0], 400)
+
+    def test_max_scored_caps_total_entries_in_request_and_variant(self):
+        entries = [{"id": f"e-{i:02d}", "doc": f"Topic {i}: keyword{i}"} for i in range(20)]
+        for i in (0, 1, 2, 3, 4):
+            entries[i]["pinned"] = True
+        base_req = {"items": [["user", "keyword12 keyword15 keyword18"]], "entries": entries, "prefilter_top_k": 10}
+        # Without max_scored, 5 pinned + 10 BM25 = 15 scored.
+        status, out = self.post(base_req)
+        self.assertEqual((status, out["entries_scored"]), (200, 15))
+        # Per-request max_scored=7 keeps all 5 pinned + 2 BM25 = 7 total.
+        status, out = self.post({**base_req, "max_scored": 7})
+        self.assertEqual((status, out["entries_scored"]), (200, 7))
+        for i in range(5):
+            self.assertIn(f"e-{i:02d}", out["scored_ids"])
+        # Per-request max_scored <= len(pinned) keeps all pinned and 0 non-pinned.
+        status, out = self.post({**base_req, "max_scored": 3})
+        self.assertEqual((status, out["scored_ids"]), (200, [f"e-{i:02d}" for i in range(5)]))
+        # Invalid max_scored rejected with 400.
+        for bad in (-1, True, "8", 2.5):
+            self.assertEqual(self.post({**base_req, "max_scored": bad})[0], 400, bad)
+        # Variant-level max_scored applies by default and can be bypassed per-request with null or 0.
+        scorer = FakeScorer()
+        server = service.make_server(
+            "127.0.0.1", 0, service.Variant("capped", {"threshold": 0.5, "max_scored": 6}), scorer)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/score"
+            def post_capped(body):
+                r = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                           headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    return json.loads(resp.read())
+            self.assertEqual(post_capped(base_req)["entries_scored"], 6)
+            self.assertEqual(post_capped({**base_req, "max_scored": None})["entries_scored"], 15)
+            self.assertEqual(post_capped({**base_req, "max_scored": 0})["entries_scored"], 15)
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_accepts_more_than_64_entries_and_prefilters_preserving_alignment(self):
         entries = [
@@ -636,6 +694,19 @@ class PrefilterTest(unittest.TestCase):
         for query in ("the", "absent", "first"):
             self.assertEqual(prefilter.select(query, ["first", "next", "last", "pin"], 1,
                                               pinned={0, 3}), [0, 1, 3])
+
+    def test_max_scored_caps_non_pinned_entries_and_preserves_none_default(self):
+        docs = [f"Entry {i}: alpha{i}" for i in range(10)]
+        pinned = {0, 2, 4}
+        # None preserves additive pins: 3 pinned + 4 non-pinned = 7.
+        self.assertEqual(len(prefilter.select("alpha7 alpha9", docs, top_k=4, pinned=pinned, max_scored=None)), 7)
+        # max_scored=5 caps non-pinned to max(0, 5 - 3) = 2: 3 pinned + 2 best BM25 (7, 9).
+        picked = prefilter.select("alpha7 alpha9", docs, top_k=4, pinned=pinned, max_scored=5)
+        self.assertEqual(picked, [0, 2, 4, 7, 9])
+        # max_scored <= len(pinned) keeps all pinned and 0 non-pinned.
+        self.assertEqual(prefilter.select("alpha7 alpha9", docs, top_k=4, pinned=pinned, max_scored=2), [0, 2, 4])
+        # Without pins, max_scored caps top_k.
+        self.assertEqual(prefilter.select("alpha7 alpha9", docs, top_k=4, max_scored=2), [7, 9])
 
     def test_selects_relevant_entries_and_ignores_not_exclusion_clause(self):
         docs = [f"Filler {i}: routine boilerplate item number {i}." for i in range(40)]
