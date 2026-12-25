@@ -116,6 +116,13 @@ class Variant:
             raise ValueError("prefilter_top_k must be a non-negative integer or null")
         else:
             self.prefilter_top_k = raw_k
+        raw_max = spec.get("max_scored")
+        if raw_max is None:
+            self.max_scored: int | None = None
+        elif isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+            raise ValueError("max_scored must be a non-negative integer or null")
+        else:
+            self.max_scored = None if raw_max == 0 else raw_max
         self.stage2_contract, self.policies = _stage2(vid, spec)
         self.cascade = _cascade(vid, spec)
 
@@ -439,8 +446,18 @@ def parse_request(raw: bytes) -> dict:
             raise ValueError("prefilter_top_k must be a non-negative integer or null")
         else:
             req_top_k = raw_k
+    if "max_scored" not in req:
+        req_max_scored = None
+    else:
+        raw_max = req["max_scored"]
+        if raw_max is None:
+            req_max_scored = 0
+        elif isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+            raise ValueError("max_scored must be a non-negative integer or null")
+        else:
+            req_max_scored = raw_max
     return {"items": pairs, "entries": entries, "moment": moment, "deadline_ms": float(deadline),
-            "prefilter_top_k": req_top_k}
+            "prefilter_top_k": req_top_k, "max_scored": req_max_scored}
 
 
 class _CueHTTPServer(ThreadingHTTPServer):
@@ -547,7 +564,8 @@ def run_cascade(cascade: Cascade, entries: list[dict], text: str, plan, gate_pla
 
 
 def make_server(host: str, port: int, variant: Variant, scorer,
-                prefilter_top_k: int | None = None, gate_scorer=None) -> ThreadingHTTPServer:
+                prefilter_top_k: int | None = None, gate_scorer=None,
+                max_scored: int | None = None) -> ThreadingHTTPServer:
     """A server for one variant.
 
     ``scorer`` is a ``qwen.Scorer``: ``scorer.score(window, docs, pre=None, doc_tokens=None) -> (scores,
@@ -574,6 +592,8 @@ def make_server(host: str, port: int, variant: Variant, scorer,
     gate = _PriorityGate()
     selector = prefilter.Prefilter()
     top_k = variant.prefilter_top_k if prefilter_top_k is None else max(0, int(prefilter_top_k))
+    default_max_scored = (variant.max_scored if max_scored is None
+                          else (None if int(max_scored) <= 0 else int(max_scored)))
     pruned_score = 0.0 if variant.threshold > 0.0 else variant.threshold - 1.0
 
     class Handler(BaseHTTPRequestHandler):
@@ -646,8 +666,11 @@ def make_server(host: str, port: int, variant: Variant, scorer,
             else:
                 all_docs = [e["doc"] for e in entries]
                 effective_top_k = top_k if req["prefilter_top_k"] is None else req["prefilter_top_k"]
+                effective_max_scored = (default_max_scored if req["max_scored"] is None
+                                        else (None if req["max_scored"] == 0 else req["max_scored"]))
                 pinned = {i for i, e in enumerate(entries) if e.get("pinned")}
-                selected_idx = selector.select(text, all_docs, top_k=effective_top_k, pinned=pinned)
+                selected_idx = selector.select(text, all_docs, top_k=effective_top_k, pinned=pinned,
+                                               max_scored=effective_max_scored)
                 selected_docs = [all_docs[i] for i in selected_idx]
 
             deadline_at = arrived + req["deadline_ms"] / 1000.0
@@ -741,14 +764,30 @@ def _warmup(scorer, variant):
         scorer.score(" step" * 3700, docs[:32])
 
 
+def _shutdown_compile_workers() -> None:
+    """Release TorchInductor compile worker processes after warmup so they do not stay resident."""
+    try:
+        from .qwen import torch
+        if torch is None:
+            return
+        inductor = getattr(torch, "_inductor", None)
+        async_compile = getattr(inductor, "async_compile", None)
+        shutdown = getattr(async_compile, "shutdown_compile_workers", None)
+        if callable(shutdown):
+            shutdown()
+    except Exception:
+        pass
+
+
 def serve(config_path: Path) -> int:
     cfg = load_config(config_path)
     variant = Variant(cfg["active"], cfg["variants"][cfg["active"]])
     # Inductor reads these at import time. Unit environment takes precedence.
-    for key in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE"):
+    for key in ("TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE", "TORCHINDUCTOR_COMPILE_THREADS"):
         if key in cfg:
             val = str(cfg[key])
             os.environ.setdefault(key, os.path.expanduser(val) if key == "TORCHINDUCTOR_CACHE_DIR" else val)
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
     from .qwen import Scorer
 
     def load(v):
@@ -765,6 +804,7 @@ def serve(config_path: Path) -> int:
     _warmup(scorer, variant)
     if gate_scorer is not None:
         _warmup(gate_scorer, gate_variant)
+    _shutdown_compile_workers()
     server = make_server(cfg["host"], int(cfg["port"]), variant, scorer, gate_scorer=gate_scorer)
     started = {"serving": variant.id, "attention": variant.attention, "threshold": variant.threshold,
                "host": cfg["host"], "port": cfg["port"], "load_s": round(loaded, 1),
