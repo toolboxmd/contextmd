@@ -20,8 +20,8 @@ them as `session_start`.
 _Avoid_: lane
 
 **Exact key**:
-An entry key (`command`, `path` or `error`) matched literally against a tool
-call's command, file path or error.
+An entry key (`command`, `path`, `write-path` or `error`) matched literally
+against a tool call's command, file path, written file path or error.
 
 **Must-know-before**:
 An entry flag: a match before a tool call denies the call so the agent reads

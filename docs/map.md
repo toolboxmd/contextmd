@@ -75,7 +75,7 @@ flowchart TB
         M["Moment: user message, tool call or error"]
         %% M: #3
         EK["Exact keys: command / path / write-path / error, can block the call"]
-        %% EK: #3 #11 #119
+        %% EK: #3 #11 #119 #121
         RL["Search: BM25 and vectors over cards"]
         %% RL: #14
         CU["Cue: trained model reads situation text with SDPA or FlexAttention"]

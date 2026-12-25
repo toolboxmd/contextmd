@@ -57,7 +57,7 @@ class Entry:
         if keys.is_write:
             for pattern in self.write_paths:
                 rx = glob_regex(pattern)
-                if any(rx.match(p) for p in keys.paths):
+                if any(rx.match(p) for p in keys.write_paths):
                     return 'write-path:' + pattern
         if keys.error:
             for sig in self.errors:
