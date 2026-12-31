@@ -28,11 +28,13 @@ An entry flag: a match before a tool call denies the call so the agent reads
 the entry before acting.
 
 **Deny-once**:
-The rule that a must-know-before entry denies a matching tool call once per
-entry version per session; the retry passes.
+The rule that a must-know-before entry stops denying matching tool calls for the
+rest of the context epoch once the agent has read or been shown it in full.
+Until then retries are denied too, up to three denies the agent was shown per
+entry version.
 
 **Budget**:
-The characters ContextMD may add in one turn (`turn_budget`), split into a
+The UTF-8 bytes ContextMD may add in one turn (`turn_budget`), split into a
 serve share and a deny share. Session-start files have their own limits.
 _Avoid_: pool
 

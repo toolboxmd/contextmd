@@ -96,7 +96,7 @@ flowchart TB
         %% MK: toolboxmd/chromeria#1592 toolboxmd/chromeria PR #233 toolboxmd/chromeria#231
         PK["Path keys on shell commands"]
         %% PK: toolboxmd/chromeria#234
-        FR["Pointer lifts only on a full read"]
+        FR["Pointer lifts on a full read or proven inline delivery"]
         %% FR: toolboxmd/chromeria PR #226 toolboxmd/chromeria#225
         CK["Command keys fire on runs, not mentions"]
         %% CK: toolboxmd/chromeria#232 toolboxmd/chromeria#284
