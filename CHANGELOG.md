@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.1] - 2026-12-31
+
+### Changed
+
+- Cap TorchInductor compile workers, add opt-in Cue max_scored cap, eliminate O(N*M) report/log queries, and report SQLite freelist bloat
+
 ## [1.12.0] - 2026-12-31
 
 ### Added

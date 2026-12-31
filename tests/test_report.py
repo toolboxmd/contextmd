@@ -423,6 +423,35 @@ class ReportTest(unittest.TestCase):
         (self.tmp / "userdata" / "contextmd.sqlite").unlink()
         self.assertIn("No serving log", self.run_report())
 
+    def test_multiple_claims_prefer_non_null_checked_value(self):
+        self.log.serve(checked=None, lift="read", session="a")
+        self.log.db.execute(
+            "INSERT INTO claims (delivery, kind, harness, session, epoch, entry, version, whole, settled,"
+            " candidate_id, evidence, tool_use_id, checked) VALUES ('d1-b', 'deny', 'claude', 'a', 1,"
+            " 'agentsmd-version-control', 'v1', 1, 1, 1, 'projection', 'toolu_1', 'shown')"
+        )
+        self.log.db.commit()
+        self.assertEqual(self.rows()[0]["shown"], "yes")
+
+    def test_log_records_batches_candidates_across_chunk_boundary(self):
+        from contextmd.serve import log
+        for i in range(510):
+            mid = self.log.moment(session="chunked", at=1000.0 + i)
+            if i % 2 == 0:
+                self.log.db.execute(
+                    "INSERT INTO candidates (moment_id, matcher, entry, version, key, seam, outcome, extra_json)"
+                    " VALUES (?, 'exact_key', ?, 'v1', 'k', 'context', 'injected', ?)",
+                    (mid, f"entry-{i}", json.dumps({"tag": i})),
+                )
+        self.log.db.commit()
+        recs = list(log.records(self.tmp / "userdata" / "contextmd.sqlite", session="chunked"))
+        self.assertEqual(len(recs), 510)
+        self.assertEqual(recs[0]["serves"][0]["entry"], "entry-0")
+        self.assertEqual(recs[0]["serves"][0]["tag"], 0)
+        self.assertEqual(recs[1]["serves"], [])
+        self.assertEqual(recs[508]["serves"][0]["entry"], "entry-508")
+        self.assertEqual(recs[509]["serves"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -156,12 +156,24 @@ class Prefilter:
             return len(self._docs)
 
     def select(self, window: str, docs: list[str], top_k: int = DEFAULT_TOP_K, *,
-               pinned: set[int] | None = None) -> list[int]:
-        """Keep pins plus the top K other docs, in input order."""
-        if not pinned or top_k <= 0:
-            return self._rank(window, docs, top_k)
+               pinned: set[int] | None = None, max_scored: int | None = None) -> list[int]:
+        """Keep pins plus up to top_k other docs, optionally capping total scored entries at max_scored."""
+        cap = max_scored if (max_scored is not None and max_scored > 0) else None
+        if not pinned:
+            effective_k = top_k
+            if cap is not None:
+                effective_k = min(top_k, cap) if top_k > 0 else cap
+            return self._rank(window, docs, effective_k)
+        if top_k <= 0:
+            if cap is None:
+                return list(range(len(docs)))
+            budget = max(0, cap - len(pinned))
+        else:
+            budget = top_k if cap is None else min(top_k, max(0, cap - len(pinned)))
+        if budget == 0:
+            return sorted(pinned)
         others = [i for i in range(len(docs)) if i not in pinned]
-        selected = self._rank(window, [docs[i] for i in others], top_k)
+        selected = self._rank(window, [docs[i] for i in others], budget)
         return sorted(pinned.union(others[i] for i in selected))
 
     def _rank(self, window: str, docs: list[str], top_k: int) -> list[int]:
@@ -212,6 +224,6 @@ _DEFAULT = Prefilter()
 
 
 def select(window: str, docs: list[str], top_k: int = DEFAULT_TOP_K, *,
-           pinned: set[int] | None = None) -> list[int]:
+           pinned: set[int] | None = None, max_scored: int | None = None) -> list[int]:
     """Select the top-K candidate doc indices using the shared bounded-cache pre-filter."""
-    return _DEFAULT.select(window, docs, top_k=top_k, pinned=pinned)
+    return _DEFAULT.select(window, docs, top_k=top_k, pinned=pinned, max_scored=max_scored)
