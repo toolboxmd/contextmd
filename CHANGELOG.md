@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.2] - 2026-12-31
+
+### Changed
+
+- Document full-text must-know denies on Claude Code and their budget, in parity with Chromeria #1592
+
 ## [1.11.1] - 2026-12-25
 
 ### Changed

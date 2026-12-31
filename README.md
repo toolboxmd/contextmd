@@ -98,8 +98,9 @@ Answer every prompt of the PR template before opening a PR.
   `exit code 2`) also marks the call failed.
 - `target` on a short must-know-before entry makes a pointer rule: the deny names
   that file, relative to the entry, and the rule lifts once the agent is seen
-  reading it in full. Without `target` a short rule that fits is in the deny
-  itself.
+  reading it in full. On Claude Code the deny carries the file's full text
+  instead when it fits (see [What is served when](#what-is-served-when)).
+  Without `target` a short rule that fits is in the deny itself.
 - Keys take a string or a non-empty flow string list; any one match serves
   the entry.
 - `id` defaults to the file name without `.md` and must stay within 120
@@ -138,7 +139,7 @@ AgentsMD: follow the research procedure.
 | --- | --- |
 | Session start | The session-start files, outside the turn budgets (Claude Code). After compaction or `/clear` a new context epoch starts; the configured Great Library pointer is served first within the run budget (Claude Code, Codex). |
 | User message | A new Chromeria run is a new turn: an 8,000-byte serve budget and a 2,000-byte deny budget. Cue scores the conversation and its fires are served at once (on Grok, at the next `PreToolUse`). |
-| Before a tool call | A matching must-know-before entry denies the call. A record-pointer rule keeps denying until a full read of its target in this session and context epoch; an entry self-pointer needs a full read after that version's first deny. An inline rule lifts once the model was shown it whole. After 3 denies without that, the next call passes, logged `not_read_capped`. One deny carries every whole rule that fits; the rest deny their next matching call. |
+| Before a tool call | A matching must-know-before entry denies the call. A record-pointer rule keeps denying until a full read of its target in this session and context epoch; an entry self-pointer needs a full read after that version's first deny. An inline rule lifts once the model was shown it whole. After 3 denies without that, the next call passes, logged `not_read_capped`. One deny carries every whole rule that fits; the rest deny their next matching call. On Claude Code an unread target arrives in full inside the deny, so the retry needs no separate read. |
 | Tool result or failure | Other matching entries and the Cue fires, first fit within the serve budget and 2,000 bytes per output. On Grok, which discards this output, they are printed at the next `PreToolUse`. |
 | Before done | Logged only. |
 
@@ -173,6 +174,16 @@ check still runs, and its rule shows at the next model call. On 2.x the Great
 Library pointer is a stored message just before the user's message, and after a
 compaction it returns with the next user message rather than in the
 continuation.
+
+A target's full text goes into a deny only on Claude Code, whose deny reasons
+were measured to arrive whole up to 20,014 characters. The whole deny must fit
+20,000 bytes. The text is charged to the turn's 8,000-byte serve budget and
+must leave 2,000 bytes of it, plus the Great Library pointer's size, for Cue
+and Library cards. It is sent once per context epoch, or again if another
+hook's deny hid it. The rule lifts as `delivered_inline` once Chromeria finds
+the text in the call's recorded output. Otherwise, and for an entry served as
+a pointer to itself, the deny names the file to read. Codex, Grok and OpenCode
+always name the file.
 
 A deny counts as shown only with evidence. On Claude Code and Grok, Chromeria
 records the text the model saw for a denied call; when another hook's deny

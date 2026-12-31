@@ -44,6 +44,12 @@ token at each end.
 | Grok Build | The context was clipped at 10,000 characters. The tail token was lost. |
 | OpenCode | All 11,951 appended characters arrived. No limit was seen at this size. |
 
+A `PreToolUse` deny reason has its own limit. On Claude Code 2.1.358
+(2026-12-31), reasons of 5,013, 9,913, 10,114 and 20,014 characters all
+arrived whole in the tool result, tail token included
+([chromeria#1592](https://github.com/toolboxmd/chromeria/issues/1592)). Codex
+and OpenCode were not measured above 2,000 bytes. Grok shows 256 characters.
+
 ### Findings that change the serving design
 
 - Grok Build drops `additionalContext` from `PostToolUse` and from

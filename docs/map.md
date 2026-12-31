@@ -93,7 +93,7 @@ flowchart TB
         TS["Tests: item format, search inputs, query, serve gate"]
         %% TS: #14
         MK["Must-know rule before its action"]
-        %% MK: toolboxmd/chromeria PR #233 toolboxmd/chromeria#231
+        %% MK: toolboxmd/chromeria#1592 toolboxmd/chromeria PR #233 toolboxmd/chromeria#231
         PK["Path keys on shell commands"]
         %% PK: toolboxmd/chromeria#234
         FR["Pointer lifts only on a full read"]
