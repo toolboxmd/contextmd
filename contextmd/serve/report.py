@@ -184,19 +184,26 @@ def rows(db_path: Path, observer: Observer, since: float | None = None, candidat
         has_fact = {"shown", "shown_json"} <= {c[1] for c in db.execute("PRAGMA table_info(deliveries)")}
         extra = ", dl.shown AS context_shown, dl.shown_json" if has_fact else ", NULL AS context_shown, NULL AS shown_json"
         join = "LEFT JOIN deliveries dl ON dl.delivery = m.delivery" if has_fact else ""
+        claims_checked: dict[int, str | None] = {}
+        for cid, chk in db.execute("SELECT candidate_id, checked FROM claims"):
+            if cid not in claims_checked or (claims_checked[cid] is None and chk is not None):
+                claims_checked[cid] = chk
+        must_know_set = {(entry, version) for entry, version in db.execute("SELECT DISTINCT entry, version FROM deny_state")}
+        carried_at_map: dict[tuple[int, str, str], str | None] = {}
+        for cid, entry, version, kind in db.execute(
+            """SELECT pc.candidate_id, ca.entry, ca.version, om.kind
+               FROM carries ca
+               JOIN claims pc ON pc.delivery = ca.delivery
+               JOIN candidates oc ON oc.id = ca.candidate_id
+               JOIN moments om ON om.id = oc.moment_id"""
+        ):
+            carried_at_map.setdefault((cid, entry, version), kind)
         served = db.execute(
             f"""SELECT c.id AS candidate_id, c.entry, c.version, c.key, c.seam, c.outcome, m.owners_json,
                       m.id AS moment_id, m.received_at, m.harness, m.kind, m.session, m.epoch, m.tool_use_id,
-                      (SELECT checked FROM claims cl WHERE cl.candidate_id = c.id
-                        ORDER BY cl.checked IS NULL LIMIT 1) AS checked,
                       d.lifted, d.lift_outcome,
                       EXISTS (SELECT 1 FROM moments later WHERE later.harness = m.harness
-                              AND later.session = m.session AND later.received_at > m.received_at) AS went_on,
-                      EXISTS (SELECT 1 FROM deny_state k WHERE k.entry = c.entry AND k.version = c.version) AS must_know,
-                      (SELECT om.kind FROM claims pc JOIN carries ca ON ca.delivery = pc.delivery
-                         AND ca.entry = c.entry AND ca.version = c.version
-                         JOIN candidates oc ON oc.id = ca.candidate_id JOIN moments om ON om.id = oc.moment_id
-                       WHERE pc.candidate_id = c.id LIMIT 1) AS carried_at {extra}
+                              AND later.session = m.session AND later.received_at > m.received_at) AS went_on{extra}
                FROM candidates c JOIN moments m ON m.id = c.moment_id
                LEFT JOIN deny_state d ON c.seam = 'deny' AND d.harness = m.harness AND d.session = m.session
                     AND d.epoch = m.epoch AND d.entry = c.entry AND d.version = c.version
@@ -213,8 +220,9 @@ def rows(db_path: Path, observer: Observer, since: float | None = None, candidat
         if (r["entry"] or "").startswith(CANARY_PREFIX):
             canaries += 1
             continue
+        carried_at = carried_at_map.get((r["candidate_id"], r["entry"], r["version"]))
         after_call = (r["seam"] == "context" and r["kind"] in ("tool_result", "tool_failure")) or (
-            r["seam"] == "carry_print" and r["carried_at"] in ("tool_result", "tool_failure"))
+            r["seam"] == "carry_print" and carried_at in ("tool_result", "tool_failure"))
         ev, event_id = evidence(observer, r["harness"], r["session"], r["tool_use_id"], r["received_at"])
         consumed = None
         shown_reason = None
@@ -223,8 +231,9 @@ def rows(db_path: Path, observer: Observer, since: float | None = None, candidat
             shown = "yes" if consumed else "no" if r["context_shown"] == "not_shown" else "unproven"
             shown_reason = None if consumed else _reason(r["shown_json"])
         else:
-            shown = ("no" if r["checked"] == "hidden" or r["outcome"] == "hidden"
-                     else "yes" if r["checked"] == "shown" else "unproven")
+            checked = claims_checked.get(r["candidate_id"])
+            shown = ("no" if checked == "hidden" or r["outcome"] == "hidden"
+                     else "yes" if checked == "shown" else "unproven")
         out.append({
             "moment_id": r["moment_id"], "candidate_id": r["candidate_id"], "at": r["received_at"],
             "harness": r["harness"], "session": r["session"], "epoch": r["epoch"], "tool_use_id": r["tool_use_id"],
@@ -236,7 +245,7 @@ def rows(db_path: Path, observer: Observer, since: float | None = None, candidat
             "consumed": asdict(consumed) if consumed else None,
             "lift": None if r["seam"] != "deny" else r["lift_outcome"] if r["lifted"]
                     else "open" if r["went_on"] else "pending",
-            "late": bool(after_call and r["must_know"]),
+            "late": bool(after_call and (r["entry"], r["version"]) in must_know_set),
             "evidence": ev, "event_id": event_id,
         })
     return out, canaries

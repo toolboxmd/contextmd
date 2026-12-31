@@ -268,6 +268,7 @@ class Scorer:
         self.causal = m
         self._init_text(lambda s: self.tok.encode(s, add_special_tokens=False), instruction, max_doc_cache)
         self.yes, self.no = self.tok.convert_tokens_to_ids("yes"), self.tok.convert_tokens_to_ids("no")
+        self._yes_no_w = m.lm_head.weight[[self.yes, self.no]].detach().float()
 
     @classmethod
     def text_only(cls, enc, instruction: str, max_doc_cache: int = MAX_DOC_CACHE) -> "Scorer":
@@ -345,7 +346,9 @@ class Scorer:
             del allow
         last = torch.tensor(last_idx, dtype=torch.long, device="cuda")
         h = self._decoder(input_ids=ids, position_ids=pos, attention_mask=mask, use_cache=False).last_hidden_state
-        w = self.causal.lm_head.weight[[self.yes, self.no]]
+        w = getattr(self, "_yes_no_w", None)
+        if w is None:
+            w = self.causal.lm_head.weight[[self.yes, self.no]]
         return _logit_difference(h[0, last], w)
 
     def score(self, window: str, docs: list[str], pre=None, doc_tokens=None) -> tuple[list[float], dict]:

@@ -334,6 +334,43 @@ class HealthTest(HealthFixture, unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertFalse(self.state.exists())
 
+    def test_database_size_and_freelist_bloat_finding(self):
+        from unittest import mock
+        from contextmd.serve import health
+        self.assertEqual(health.owner("database/bloat"), "toolboxmd/chromeria")
+        self.assertEqual(health.BLOAT_MIN_BYTES, 512 * 1024 * 1024)
+        self.assertEqual(health.BLOAT_MIN_RATE, 0.50)
+        # Create real SQLite freelist pages (>50% of DB) by inserting and deleting rows.
+        self.db.execute("CREATE TABLE _pad (id INTEGER PRIMARY KEY, blob TEXT)")
+        self.db.executemany("INSERT INTO _pad (blob) VALUES (?)", [("x" * 2000,) for _ in range(120)])
+        self.db.commit()
+        self.db.execute("DELETE FROM _pad")
+        self.db.commit()
+        db_path = self.tmp / "userdata" / "contextmd.sqlite"
+        # Below 512 MiB threshold: report shows DB size + freelist %, no finding emitted.
+        res = health.measure(db_path, NOW - 3600, NOW, ["claude"], NOW)
+        self.assertGreater(res.db_bytes, 0)
+        self.assertGreater(res.db_freelist_bytes / res.db_bytes, 0.50)
+        self.assertEqual(res.findings, [])
+        rep = health.report(res, ["claude"], "testbox")
+        self.assertIn("Database:", rep)
+        self.assertIn("freelist", rep)
+        # Above size + freelist thresholds: emits database/bloat owned by toolboxmd/chromeria.
+        with mock.patch.object(health, "BLOAT_MIN_BYTES", 1024):
+            res_bloated = health.measure(db_path, NOW - 3600, NOW, ["claude"], NOW)
+        self.assertEqual([f.cls for f in res_bloated.findings], ["database/bloat"])
+        sec = health.section(res_bloated.findings[0], res_bloated, "testbox")
+        self.assertIn("Serving log size:", sec)
+        self.assertIn("freelist:", sec)
+        # Above size threshold but <=50% freelist: no finding emitted.
+        self.db.execute("VACUUM")
+        self.db.commit()
+        with mock.patch.object(health, "BLOAT_MIN_BYTES", 1024):
+            res_clean = health.measure(db_path, NOW - 3600, NOW, ["claude"], NOW)
+        self.assertEqual(res_clean.db_freelist_bytes, 0)
+        self.assertEqual(res_clean.findings, [])
+        self.assertIn("freelist 0%", health.report(res_clean, ["claude"], "testbox"))
+
 
 H = 3600
 DAY = 24 * H
