@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.12.0] - 2026-12-31
+
+### Added
+
+- Add Antigravity hook installer and serving parity fixes (#125, #128)
+
 ## [1.11.2] - 2026-12-31
 
 ### Changed

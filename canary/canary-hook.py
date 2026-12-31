@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Seam canary for command hooks (Claude Code, Codex, Grok Build).
+"""Seam canary for command hooks (Claude Code, Codex, Grok Build, Antigravity).
 
 Reads one hook event on stdin, serves a fresh canary token at that seam, and
 appends one JSON line per fire to the log. Usage:
@@ -11,8 +11,8 @@ PreToolUse denies the first command containing `canary-deny` per session;
 Stop blocks the first stop per session. A command containing `canary-big`
 gets a context payload over 10,000 characters with a token at each end.
 With --pre-context, other canary commands also get PreToolUse context
-(Grok drops PostToolUse context and delivers PreToolUse context with the
-tool result instead).
+(for older Grok builds). Antigravity injects at SessionStart and PreInvocation,
+and observes PostToolUse without replying there.
 """
 import argparse
 import json
@@ -60,23 +60,31 @@ def main():
     event = ev.get("hook_event_name") or ev.get("hookEventName") or ""
     # Grok sends snake_case names (pre_tool_use); serve on the same seam.
     event = "".join(part[:1].upper() + part[1:] for part in event.split("_"))
-    session = str(ev.get("session_id") or ev.get("sessionId") or "s")
-    tool = str(ev.get("tool_name") or ev.get("toolName") or "")
-    tool_input = json.dumps(ev.get("tool_input") or ev.get("toolInput") or {})
+    agy = args.host == "antigravity"
+    call = ev.get("toolCall") or {}
+    session = str(ev.get("conversationId") or ev.get("session_id") or ev.get("sessionId") or "s")
+    tool = str(call.get("name") or ev.get("tool_name") or ev.get("toolName") or "")
+    tool_input = json.dumps(call.get("args") or ev.get("tool_input") or ev.get("toolInput") or {})
     out, toks = None, []
 
     def context(text):
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
-    if event == "UserPromptSubmit":
+    if agy and event in ("SessionStart", "PreInvocation"):
+        seam = "START" if event == "SessionStart" else "PROMPT" if ev.get("invocationNum") == 0 else "CARRY"
+        toks = [token(seam)]
+        out = {"injectSteps": [{"systemMessage": {"systemMessage": served(toks[0])}}]}
+    elif event == "UserPromptSubmit":
         toks = [token("PROMPT")]
         out = context(served(toks[0]))
     elif event == "PreToolUse" and "canary-deny" in tool_input and once(args.log, "deny", session):
         toks = [token("DENY")]
-        out = {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny",
-                                      "permissionDecisionReason": served(toks[0]) + " Then run the original command again."}}
-    elif event in ("PostToolUse", "PostToolUseFailure") and "canary" in tool_input or (
-            event == "PreToolUse" and args.pre_context and "canary" in tool_input):
+        reason = served(toks[0]) + " Then run the original command again."
+        out = {"decision": "deny", "reason": reason} if agy else {
+            "hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+    elif not agy and "canary" in tool_input and (
+            event in ("PostToolUse", "PostToolUseFailure") or event == "PreToolUse" and args.pre_context):
         seam = {"PostToolUse": "RESULT", "PostToolUseFailure": "FAILURE"}.get(event, "PRECTX")
         if "canary-big" in tool_input:
             toks = [token("BIGHEAD"), token("BIGTAIL")]
@@ -89,10 +97,14 @@ def main():
         out = {"decision": "block", "reason": served(toks[0])}
 
     body = json.dumps(out) if out else ""
+    details = {k: ev[k] for k in ("invocationNum", "reason") if k in ev}
+    for key in ("result", "error"):
+        if key in ev:
+            details[key] = str(ev[key])[:200]
     with open(args.log, "a") as fh:
         fh.write(json.dumps({"host": args.host, "event": event, "session": session, "tool": tool,
                              "input": tool_input[:200], "tokens": toks, "chars": len(body),
-                             "t_start": t0, "t_end": time.time()}) + "\n")
+                             "t_start": t0, "t_end": time.time(), **details}) + "\n")
     sys.stdout.write(body)
 
 

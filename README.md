@@ -4,7 +4,7 @@ Local-first context and memory system for AI agents, built on Markdown.
 ## Serving
 
 Serving gives an agent stored knowledge before its next decision, inside
-Chromeria. Each harness hook (Claude Code, Codex, Grok Build, OpenCode)
+Chromeria. Each harness hook (Claude Code, Codex, Grok Build, OpenCode, Antigravity)
 forwards its raw event to the serving module of the local Chromeria server,
 which matches it against the stores below, decides what to serve or deny, and
 logs the moment. Serving state and the serving log live in Chromeria
@@ -212,7 +212,7 @@ an older server rejects unknown config keys and then serves nothing.
 Install the hook per harness for the Chromeria base directory:
 
 ```sh
-bin/contextmd-serve install claude --base ~/.t3     # also: codex, grok, opencode
+bin/contextmd-serve install claude --base ~/.t3     # also: codex, grok, opencode, antigravity
 ```
 
 Install issues an ordinary Chromeria session for the hooks with Chromeria's
@@ -220,11 +220,21 @@ Install issues an ordinary Chromeria session for the hooks with Chromeria's
 365 days) and stores it in `<base>/userdata/contextmd/hook-credential`, mode
 0600; installing again reuses it until 30 days before it expires, and
 `--renew` replaces it at once. A replaced session is revoked; if that fails,
-the install fails and the next one retries it. Install writes the harness's
-user-level hook configuration (for Codex, the Codex home of every Chromeria
-Codex instance, with trust hashes recorded where that instance's Codex reads
-them), keeps other hooks, file permissions and symlinks, and backs up each
-changed file as `<file>.contextmd-backup`. The hook finds the server through
+the install fails and the next one retries it. Install keeps other hooks, file
+permissions and symlinks, and backs up each changed hook file as
+`<file>.contextmd-backup`.
+
+- Claude Code: each enabled Chromeria instance's `homePath` or `configDir`,
+  defaulting to `$CLAUDE_CONFIG_DIR` or `~/.claude`.
+- Codex: each enabled instance's Codex home, with trust hashes recorded where
+  that instance reads them.
+- Antigravity: only the `contextmd` namespace in `$GEMINI_HOME/config/hooks.json`
+  (default `~/.gemini/config/hooks.json`). Serving requires the matching
+  [Chromeria profile](https://github.com/toolboxmd/chromeria/issues/1591).
+- OpenCode: the backup goes in `~/.config/opencode/`, outside the scanned
+  `plugins/` directory.
+
+The hook finds the server through
 Chromeria's `<base>/userdata/server-runtime.json`. With the server down, the
 hook gives up at once. A slow or unreachable server is cut off after 2.7 seconds
 (4 for Grok; on OpenCode 2, or 2.7 for a user message), and the call runs

@@ -374,10 +374,38 @@ function pushText(message, text) {
 }
 
 function appendToolText(input, text) {
+  // A thrown call has a Tool.Error instead of a result.
+  if (input.status === "error") {
+    const message = toolErrorText(input.error) + "\n\n" + text;
+    if (input.error && typeof input.error === "object") input.error.message = message;
+    else input.error = message;
+    return;
+  }
   const result = input.result || {};
   const content = Array.isArray(result.content) ? [...result.content] : [];
   content.push({ type: "text", text });
   input.result = { ...result, content };
+}
+
+function toolErrorText(error) {
+  const message = typeof error === "string" ? error : error?.message;
+  return typeof message === "string" && message ? message : "Tool.Error";
+}
+
+function v1Output(input) {
+  if (input.status === "error") {
+    const error = toolErrorText(input.error).slice(-MAX_OUTPUT);
+    return { metadata: { exit: 1, truncated: false }, error, output: error };
+  }
+  const result = input.result || {};
+  const out = Array.isArray(result.content)
+    ? result.content.filter((p) => p && p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n")
+    : "";
+  const meta = result.metadata || {};
+  const exit = meta.exit ?? result.output?.exitCode;
+  // A cut read must stay partial (chromeria#225), as in the 1.x hook.
+  const truncated = meta.truncated === true || /\(line truncated to \d+ chars\)/.test(out);
+  return { metadata: { exit, truncated }, output: out.slice(-MAX_OUTPUT) };
 }
 
 /** Saved pointer messages in a 2.x request: user messages whose stored metadata carries the mark. */
@@ -395,7 +423,7 @@ const ownedMessages = (messages) => messages.filter((m) => m.role === "user"
  *   A tool that skips the permission check gets its pre-tool rule appended to its
  *   completed tool result in `tool.hook("execute.after")`.
  * - `tool.hook("execute.after")` appends any post-tool rule text directly to
- *   `input.result.content`, which OpenCode 2.x persists in session history at the
+ *   `input.result.content` or `input.error.message` for a thrown call, at the
  *   end of the conversation instead of mutating earlier user messages.
  * - The pointer is a stored synthetic message (`session.synthetic`) instead of a
  *   patched part, saved from the prompt hook: it then lands before the user's
@@ -408,15 +436,16 @@ const ownedMessages = (messages) => messages.filter((m) => m.role === "user"
 async function setup(ctx) {
   const directory = (ctx.location && ctx.location.directory) || process.cwd();
   const session = ctx.session;
-  // Calls whose pre-tool moment returned a deny, waiting for their permission check
-  // (or execute.after if the tool skips permission evaluation).
+  // Keep the call identity after a permission deny: execute.after reports that deny
+  // as a Tool.Error too. Only pending rules still own a reservation.
   const denied = new Map();
+  const callKey = (sessionID, id) => JSON.stringify([sessionID, id]);
 
   async function dropDenied(sessionID) {
     for (const [callID, item] of denied) {
       if (item.sessionID !== sessionID) continue;
       denied.delete(callID);
-      await item.release();
+      if (!item.applied) await item.release();
     }
   }
 
@@ -513,7 +542,7 @@ async function setup(ctx) {
       if (got && got.reply) await got.release();
       return;
     }
-    denied.set(input.id, {
+    denied.set(callKey(input.sessionID, input.id), {
       sessionID: input.sessionID,
       turn,
       text,
@@ -523,9 +552,10 @@ async function setup(ctx) {
   });
 
   await ctx.permission.hook("evaluate", async (input) => {
-    const call = input.source && input.source.type === "tool" ? input.source.id : undefined;
-    const deny = call && denied.get(call);
-    if (!deny) return;
+    if (input.source?.type !== "tool") return;
+    const call = callKey(input.sessionID, input.source.id);
+    const deny = denied.get(call);
+    if (!deny || deny.applied) return;
     denied.delete(call);
     // A new user message since dropped the rule; a stop without it must not happen.
     if ((turns.get(deny.sessionID) || 0) !== deny.turn || endpoint() === null) {
@@ -535,34 +565,31 @@ async function setup(ctx) {
     if (await deny.settle() === "refused") return;
     input.effect = "deny";
     input.message = deny.text;
+    denied.set(call, { sessionID: input.sessionID, applied: true });
   });
 
   await ctx.tool.hook("execute.after", async (input) => {
-    const pendingDeny = denied.get(input.id);
-    denied.delete(input.id);
-    if (input.status !== "completed") {
+    if (input.status === "pending" || input.status === "running") return;
+    const key = callKey(input.sessionID, input.id);
+    const pendingDeny = denied.get(key);
+    denied.delete(key);
+    if (pendingDeny?.applied) return;
+    const failed = input.status === "error";
+    if (!failed && input.status !== "completed") {
       if (pendingDeny) await pendingDeny.release();
       return;
     }
     const turn = turns.get(input.sessionID) || 0;
     const call = v1Call(input.tool, input.input);
-    const result = input.result || {};
-    const out = Array.isArray(result.content)
-      ? result.content.filter((p) => p && p.type === "text" && typeof p.text === "string").map((p) => p.text).join("\n")
-      : "";
-    const meta = result.metadata || {};
-    const exit = meta.exit ?? (result.output && result.output.exitCode);
-    // A cut read must stay partial (chromeria#225), as in the 1.x hook.
-    const truncated = meta.truncated === true || /\(line truncated to \d+ chars\)/.test(out);
     const got = await moment({
       hook: "tool.execute.after",
       directory,
       input: { tool: call.tool, sessionID: input.sessionID, callID: input.id, args: call.args },
-      output: { metadata: { exit, truncated }, output: out.slice(-MAX_OUTPUT) },
+      output: v1Output(input),
     });
     // A tool that skipped permission.evaluate still gets its pre-tool rule in its result.
     if (pendingDeny) {
-      if ((turns.get(pendingDeny.sessionID) || 0) !== pendingDeny.turn || endpoint() === null) {
+      if (failed || (turns.get(pendingDeny.sessionID) || 0) !== pendingDeny.turn || endpoint() === null) {
         await pendingDeny.release();
       } else if (await pendingDeny.settle() !== "refused") {
         appendToolText(input, pendingDeny.text);
