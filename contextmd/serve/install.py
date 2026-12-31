@@ -15,11 +15,12 @@ a session it replaces; ``t3 auth session revoke`` ends it. The hook finds the se
 ContextMD's own hooks; other hooks stay. Every file it changes is first copied
 to ``<file>.contextmd-backup``.
 
-- Claude Code: ``~/.claude/settings.json`` (or ``$CLAUDE_CONFIG_DIR``).
+- Antigravity: the ``contextmd`` namespace in ``$GEMINI_HOME/config/hooks.json`` (default ``~/.gemini``).
+- Claude Code: ``settings.json`` in each Claude home (default ``$CLAUDE_CONFIG_DIR`` or ``~/.claude``).
 - Codex: ``hooks.json`` in every Codex home the Chromeria Codex instances use
   (``~/.codex`` by default), and each new hook's trust hash in ``config.toml``.
 - Grok Build: ``~/.grok/hooks/contextmd.json``.
-- OpenCode: ``~/.config/opencode/plugins/contextmd.js``.
+- OpenCode: ``~/.config/opencode/plugins/contextmd.js``, backed up one directory above.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -34,6 +36,7 @@ import stat
 import subprocess
 import time
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 
@@ -72,11 +75,20 @@ EVENTS = {
     "grok": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostCompact",
              "Stop"],
 }
-HARNESSES = sorted([*EVENTS, "opencode"])
+HARNESSES = sorted([*EVENTS, "antigravity", "opencode"])
+
+
+def antigravity_hooks(command: str) -> dict:
+    """Antigravity groups only tool events by matcher."""
+    commands = [{"type": "command", "command": command, "timeout": 5}]
+    tools = [{"matcher": "run_command|read_file|edit_file|write_file", "hooks": commands}]
+    return {"SessionStart": commands, "PreInvocation": commands, "PreToolUse": tools, "PostToolUse": tools}
 
 
 def hooks_block(harness: str, base: Path) -> dict:
-    """The ``hooks`` block (Claude Code, Codex, Grok) that forwards every serving event."""
+    """The command-hook configuration printed by ``hooks`` and written by ``install``."""
+    if harness == "antigravity":
+        return {"contextmd": antigravity_hooks(hook_command(harness, base))}
     group = {"hooks": [{"type": "command", "command": hook_command(harness, base), "timeout": 5}]}
     return {"hooks": {e: [group] for e in EVENTS[harness]}}
 
@@ -86,7 +98,8 @@ def plugin_source(base: Path) -> str:
     return src.replace('"__BASE__"', json.dumps(str(base)))
 
 
-def _write(path: Path, text: str, mode: int | None = None, backup: bool = True) -> None:
+def _write(path: Path, text: str, mode: int | None = None, backup: bool = True,
+           *, backup_path: Path | None = None) -> None:
     """Replace a file atomically. A symlink is followed, so its target is updated and backed
     up; an existing file keeps its permissions unless ``mode`` says otherwise."""
     target = Path(os.path.realpath(path))
@@ -94,7 +107,7 @@ def _write(path: Path, text: str, mode: int | None = None, backup: bool = True) 
     if mode is None:
         mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o644
     if backup and target.exists():
-        shutil.copy2(target, target.with_name(target.name + ".contextmd-backup"))
+        shutil.copy2(target, backup_path or target.with_name(target.name + ".contextmd-backup"))
     tmp = target.with_name(target.name + ".contextmd-tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     with os.fdopen(fd, "w") as fh:
@@ -191,27 +204,86 @@ def _merge_hooks(path: Path, block: dict) -> None:
     _write(path, json.dumps(data, indent=2) + "\n")
 
 
-def codex_homes(base: Path) -> list[tuple[Path, Path]]:
-    """``(shared, effective)`` Codex homes of the enabled Chromeria Codex instances on this base.
+def _merge_antigravity(path: Path, namespace: dict) -> None:
+    """Splice just our value into a validated object, retaining foreign bytes, even formatting."""
+    target = path.resolve()
+    exists = target.exists()
+    try:
+        original = target.read_bytes().decode("utf-8") if exists else "{}\n"
+        data = json.loads(original)
+    except ValueError as exc:
+        raise InstallError(f"invalid hooks in {path}; left unchanged: {exc}") from exc
+    if not isinstance(data, dict):
+        raise InstallError(f"expected a namespace object in {path}; left unchanged")
 
-    Mirrors Chromeria's resolution (CodexHomeLayout, CodexManagedHome): the shared home is
-    ``homePath`` or ``~/.codex``; the effective home is the shadow home, set explicitly or, for
-    any instance other than ``codex``, ``<base>/userdata/providers/codex/<id>/shadow``. The
-    primary instance falls back to the legacy ``providers.codex`` settings.
-    """
+    # raw_decode skips whole nested values, so a nested "contextmd" cannot match.
+    decoder = json.JSONDecoder()
+    separators = re.compile(r"[\s,:]*")
+    cursor = separators.match(original, original.index("{") + 1).end()
+    span = None
+    seen = set()
+    while original[cursor] != "}":
+        name, end = decoder.raw_decode(original, cursor)
+        if name in seen:
+            raise InstallError(f"duplicate namespace in {path}; left unchanged")
+        seen.add(name)
+        start = separators.match(original, end).end()
+        _, end = decoder.raw_decode(original, start)
+        if name == "contextmd":
+            span = (start, end)
+        cursor = separators.match(original, end).end()
+
+    value = json.dumps(namespace, indent=2).replace("\n", "\n  ")
+    if span:
+        text = original[:span[0]] + value + original[span[1]:]
+    else:
+        prefix = original[:cursor].rstrip() + ("," if data else "")
+        text = prefix + '\n  "contextmd": ' + value + "\n" + original[cursor:]
+    if json.loads(text) != {**data, "contextmd": namespace}:
+        raise InstallError(f"installing would change other namespaces in {path}; left unchanged")
+    if text == original:
+        return
+    if exists:
+        _write(target.with_name(target.name + ".contextmd-backup"), original, mode=0o600, backup=False)
+    _write(target, text, mode=None if exists else 0o600, backup=False)
+
+
+def _enabled_instances(base: Path, driver: str) -> Iterator[tuple[str, dict]]:
+    """Enabled Chromeria instances, falling back to legacy settings for the primary."""
     try:
         settings = json.loads((base / "userdata" / "settings.json").read_text())
     except (OSError, ValueError):
         settings = {}
     instances = dict(settings.get("providerInstances") or {})
-    if "codex" not in instances:
-        instances["codex"] = {"driver": "codex", "config": (settings.get("providers") or {}).get("codex") or {}}
-    homes = set()
+    if driver not in instances:
+        instances[driver] = {"driver": driver, "config": (settings.get("providers") or {}).get(driver) or {}}
     for instance_id, inst in instances.items():
         config = inst.get("config") or {}
         # Chromeria treats an explicit false on the instance or in its config as disabled.
-        if inst.get("driver") != "codex" or inst.get("enabled") is False or config.get("enabled") is False:
+        if inst.get("driver") != driver or inst.get("enabled") is False or config.get("enabled") is False:
             continue
+        yield instance_id, config
+
+
+def claude_homes(base: Path) -> list[Path]:
+    """Distinct settings directories of enabled Claude instances."""
+    default = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    homes = set()
+    for _, config in _enabled_instances(base, "claudeAgent"):
+        home = str(config.get("homePath") or "").strip() or str(config.get("configDir") or "").strip()
+        homes.add(Path(home or default).expanduser().resolve())
+    return sorted(homes)
+
+
+def codex_homes(base: Path) -> list[tuple[Path, Path]]:
+    """``(shared, effective)`` Codex homes of the enabled Chromeria Codex instances on this base.
+
+    Mirrors Chromeria's resolution (CodexHomeLayout, CodexManagedHome): the shared home is
+    ``homePath`` or ``~/.codex``; the effective home is the shadow home, set explicitly or, for
+    any instance other than ``codex``, ``<base>/userdata/providers/codex/<id>/shadow``.
+    """
+    homes = set()
+    for instance_id, config in _enabled_instances(base, "codex"):
         home = str(config.get("homePath") or "").strip()
         shared = Path(os.path.expanduser(home)).resolve() if home else Path.home() / ".codex"
         shadow = str(config.get("shadowHomePath") or "").strip()
@@ -312,10 +384,15 @@ def install(harness: str, base: Path, t3: str = "t3", renew: bool = False) -> li
         raise InstallError(f"{base} is not a Chromeria base directory (no userdata)")
     written = [str(issue_credential(base, t3, renew))]
     home = Path.home()
-    if harness == "claude":
-        settings = Path(os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")) / "settings.json"
-        _merge_hooks(settings, hooks_block(harness, base))
-        written.append(str(settings))
+    if harness == "antigravity":
+        target = Path(os.path.expanduser(os.environ.get("GEMINI_HOME") or "~/.gemini")) / "config" / "hooks.json"
+        _merge_antigravity(target, antigravity_hooks(hook_command(harness, base)))
+        written.append(str(target))
+    elif harness == "claude":
+        for directory in claude_homes(base):
+            settings = directory / "settings.json"
+            _merge_hooks(settings, hooks_block(harness, base))
+            written.append(str(settings))
     elif harness == "codex":
         for shared, effective in codex_homes(base):
             _merge_hooks(shared / "hooks.json", hooks_block(harness, base))
@@ -333,7 +410,8 @@ def install(harness: str, base: Path, t3: str = "t3", renew: bool = False) -> li
         written.append(str(target))
     elif harness == "opencode":
         target = home / ".config" / "opencode" / "plugins" / "contextmd.js"
-        _write(target, plugin_source(base))
+        # OpenCode scans everything in plugins/, including backup files.
+        _write(target, plugin_source(base), backup_path=target.parent.parent / "contextmd.js.contextmd-backup")
         written.append(str(target))
     else:
         raise InstallError(f"unknown harness {harness!r}")

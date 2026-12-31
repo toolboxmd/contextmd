@@ -6,7 +6,29 @@ the prompt asks the model to quote every token it sees before its next tool
 call. A seam counts as delivered only when the model quotes that token before
 its next action. Serving (#3) builds only on seams this table proves.
 
-## Result (2026-10-12)
+## Live measurements (2026-12-31)
+
+These results supersede the October findings for the versions and events below.
+
+| Host | Event | What reached the model or hook |
+| --- | --- | --- |
+| Antigravity 1.5.32 | `SessionStart` | `injectSteps` arrived intact up to 48,908 B of body (49,152 B total). |
+| Antigravity 1.5.32 | `PreInvocation` | 10 KB of `injectSteps` arrived intact at turn start (`invocationNum == 0`) and on later calls (`invocationNum > 0`). Flush carried tool context on the next invocation, not at `PostInvocation`, which also fires after the final answer. |
+| Antigravity 1.5.32 | `PreToolUse` | A `deny` blocked the call and delivered its 10 KB reason intact. It beat an `agentsmd` `allow` in either order. |
+| Antigravity 1.5.32 | `PostToolUse` | The hook receives both `result` and `error`. Shell `exit 1` leaves `error: ""` and puts `Command exited with code 1.` in `result`. |
+| Grok 1.0.122 | `PostToolUse`, `PostToolUseFailure` | Both deliver `additionalContext` in the same turn, cut at 10,000 characters. Failure text is in the top-level `error` on `PostToolUseFailure`. |
+| Grok 1.0.122 | `Stop` | `reason: "end_turn"` marks a turn boundary; `reason: "shutdown"` marks shutdown. |
+| Codex 0.180.0 | `SessionStart` | `additionalContext` arrived intact at 2 KB and 8 KB. Above about 2,500 tokens, Codex cut the middle and saved the full text to a file. |
+| Codex 0.180.0 | `PreToolUse` | A `deny` reason arrived intact at 10,000 characters. |
+
+A `PreToolUse` deny reason has its own limit. On Claude Code 2.1.358
+(2026-12-31), reasons of 5,013, 9,913, 10,114 and 20,014 characters all
+arrived whole in the tool result, tail token included
+([chromeria#1592](https://github.com/toolboxmd/chromeria/issues/1592)). In that
+probe, Codex and OpenCode were not measured above 2,000 bytes. Grok shows
+256 characters. The separate Codex 0.180.0 measurement is in the table above.
+
+## Earlier results (2026-10-12)
 
 All runs ran inside Chromeria 0.0.45 on macOS, one ordinary model per host:
 Claude Code 2.1.292 with `claude-haiku-4-5`, Codex 0.160.1 with `gpt-6-astra`
@@ -44,13 +66,7 @@ token at each end.
 | Grok Build | The context was clipped at 10,000 characters. The tail token was lost. |
 | OpenCode | All 11,951 appended characters arrived. No limit was seen at this size. |
 
-A `PreToolUse` deny reason has its own limit. On Claude Code 2.1.358
-(2026-12-31), reasons of 5,013, 9,913, 10,114 and 20,014 characters all
-arrived whole in the tool result, tail token included
-([chromeria#1592](https://github.com/toolboxmd/chromeria/issues/1592)). Codex
-and OpenCode were not measured above 2,000 bytes. Grok shows 256 characters.
-
-### Findings that change the serving design
+### Findings for the October builds
 
 - Grok Build drops `additionalContext` from `PostToolUse` and from
   `UserPromptSubmit`. Serve Grok's tool-result text as `PreToolUse`
@@ -83,6 +99,12 @@ Create the thread idle, write the hooks into its folder, then send
 
 - **Claude Code:** `canary/setup.sh claude <folder>` writes
   `<folder>/.claude/settings.json`.
+- **Antigravity:** `canary/setup.sh antigravity <folder> <gemini-home>` writes
+  `<gemini-home>/config/hooks.json` in a fresh temporary profile. Omit the
+  last argument to use `<folder>/.gemini`. Set `GEMINI_HOME` to that directory
+  when launching `agy`. Look for `START`, `PROMPT` and `CARRY` tokens in
+  `injectSteps` and a one-time `DENY` reason. The log records `PostToolUse`
+  result and error previews; the hook sends no context at that event.
 - **Codex:** use a temporary `CODEX_HOME` holding a copy of `auth.json` and a
   `config.toml`. Run `canary/setup.sh codex <folder> <codex-home>`, then
   `canary/codex-trust.py <codex-home> <folder>` to record the hooks' trust

@@ -146,6 +146,13 @@ test("a deny stops the call at its permission check with the rule text and leave
   assert.equal(check.effect, "deny");
   assert.equal(check.message, RULE, "the rule goes directly into the permission deny message");
   assert.ok(f.calls.some((c) => /^\/contextmd\/v1\/settle\//.test(c.path)), "the deny delivery is settled");
+  await f.hooks["tool.execute.after"]({ tool: "shell", sessionID: "ses_b", id: "call_1", status: "error",
+    input: { command: "deploy" }, error: { _tag: "Tool.Error", message: "other session failed" } });
+  assert.equal(f.calls.find((c) => c.raw?.hook === "tool.execute.after").raw.input.sessionID, "ses_b");
+  const count = f.calls.length;
+  await f.hooks["tool.execute.after"]({ tool: "shell", sessionID: "ses_a", id: "call_1", status: "error",
+    input: { command: "deploy" }, error: { _tag: "Tool.Error", message: RULE } });
+  assert.equal(f.calls.length, count, "our permission error is not another failure or receipt");
 
   const messages = await f.context([f.user("msg_user", "deploy it")]);
   assert.equal(JSON.stringify(messages), before, "firing a deny mid-turn leaves earlier message bytes unchanged");
@@ -233,11 +240,43 @@ test("a tool result is forwarded in the 1.x shape, cut reads stay partial", asyn
     { output: { type: "text", content: "x" }, content: [{ type: "text", text: "Read file notes.md\n1: x" }], metadata: { truncated: false } });
   await after({ tool: "shell", input: { command: "make" } },
     { output: { exitCode: 2, output: "boom" }, content: [{ type: "text", text: "boom" }], metadata: { status: "completed", truncated: true, exit: 2 } });
-  await f.hooks["tool.execute.after"]({ tool: "shell", sessionID: "ses_a", id: "call_e", input: { command: "x" }, status: "error", error: { _tag: "Tool.Error" } });
+  for (const status of ["pending", "running", "cancelled"]) {
+    await after({ tool: "shell", status, input: { command: "x" } });
+  }
   const sent = f.calls.filter((c) => c.raw && c.raw.hook === "tool.execute.after").map((c) => c.raw);
-  assert.equal(sent.length, 2, "only completed calls are tool results");
+  assert.equal(sent.length, 2, "unfinished and cancelled calls are not tool results");
   assert.deepEqual(sent[0].input, { tool: "read", sessionID: "ses_a", callID: "call_r", args: { filePath: "notes.md", offset: 3 } });
   assert.deepEqual(sent[0].output, { metadata: { truncated: false }, output: "Read file notes.md\n1: x" });
   assert.equal(sent[1].input.tool, "bash");
   assert.deepEqual(sent[1].output.metadata, { exit: 2, truncated: true });
+});
+
+test("a thrown tool error forwards the failure and receives its rule in the error message", async (t) => {
+  const f = await fixture(t, { reply: () => ({ context: RULE }) });
+  const event = { tool: "read", sessionID: "ses_a", id: "call_e", input: { path: "notes.md" },
+    status: "error", error: { _tag: "Tool.Error", message: "no such file" } };
+  await f.hooks["tool.execute.after"](event);
+  assert.deepEqual(paths(f.calls), ["/contextmd/v1/moment", "/contextmd/v1/settle/<id>"]);
+  const { raw } = f.calls[0];
+  assert.equal(raw.hook, "tool.execute.after");
+  assert.deepEqual(raw.input, { tool: "read", sessionID: "ses_a", callID: "call_e", args: { filePath: "notes.md" } });
+  assert.equal(raw.output.metadata.exit, 1);
+  assert.equal(raw.output.error, "no such file");
+  assert.equal(raw.output.output, "no such file");
+  assert.equal(event.error.message, "no such file\n\n" + RULE);
+  assert.equal(event.result, undefined);
+});
+
+test("a pending rule is not a permission denial; a thrown call still reports its bounded error", async (t) => {
+  const f = await fixture(t, { reply: (raw) => raw.hook === "tool.execute.before" ? { deny: RULE } : {} });
+  const call = { tool: "shell", sessionID: "ses_a", id: "call_1", input: { command: "make" } };
+  await f.hooks["tool.execute.before"](call);
+  const error = "x".repeat(5000) + "failed";
+  await f.hooks["tool.execute.after"]({ ...call, status: "error", error });
+  const sent = f.calls.filter((c) => c.raw?.hook === "tool.execute.after");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].raw.input.tool, "bash");
+  assert.equal(sent[0].raw.output.output, error.slice(-4096));
+  assert.equal(sent[0].raw.output.error, error.slice(-4096));
+  assert.ok(paths(f.calls).includes("/contextmd/v1/release/<id>"));
 });

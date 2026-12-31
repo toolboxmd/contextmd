@@ -21,8 +21,9 @@ SHELL_TOOLS = {
     "local_shell",
     "unified_exec",
     "run_terminal_command",
+    "run_command",
 }
-PATH_FIELDS = ("file_path", "notebook_path", "path", "filePath", "target_file")
+PATH_FIELDS = ("file_path", "notebook_path", "path", "filePath", "target_file", "Path")
 PATCH_FIELDS = ("patchText", "command", "patch", "input")
 PATCH_TOOLS = {"apply_patch", "applypatch", "patch", "patch_file", "patchfile"}
 WRITE_TOOLS = {
@@ -752,6 +753,8 @@ def extract(tool: str, tool_input, cwd: str | None, error: str | None = None) ->
         command = tool_input.get("command")
         if command is None:
             command = tool_input.get("cmd")
+        if command is None:
+            command = tool_input.get("CommandLine")
         if not isinstance(command, str):
             raise Unsupported(f"{tool}: no command")
         is_write, raw_write_paths = collect_shell_writes(command)

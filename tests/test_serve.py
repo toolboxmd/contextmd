@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,16 @@ def entry(directory, name, body, **fields):
 
 
 class SegmentsTest(unittest.TestCase):
+    def test_antigravity_pascal_case_arguments(self):
+        run = keys.extract("run_command", {"CommandLine": "git status > report.txt"}, None)
+        self.assertTrue(run.has_command(["git", "status"]))
+        self.assertEqual(run.write_paths, ["report.txt"])
+        self.assertEqual(keys.extract("run_command", {"cmd": "pwd", "CommandLine": "ls"}, None).words, ["pwd"])
+        for tool in ("read_file", "edit_file", "write_file"):
+            result = keys.extract(tool, {"Path": "notes.md"}, None)
+            self.assertEqual(result.paths, ["notes.md"])
+            self.assertEqual(result.write_paths, [] if tool == "read_file" else ["notes.md"])
+
     def test_command_key_matches_words_anywhere(self):
         def hit(command, key="gh pr create"):
             e = store.Entry("e", "v", "t", commands=[key.split()])
@@ -605,6 +616,39 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual((c.cue, c.cue_url), (["/c"], "http://h:1"))
 
 
+class CanaryTest(unittest.TestCase):
+    def test_antigravity_hooks_in_a_throwaway_profile(self):
+        with tempfile.TemporaryDirectory() as d:
+            ws = Path(d) / "canary workspace"
+            ws.mkdir()
+            setup = BIN.parents[1] / "canary/setup.sh"
+            subprocess.run([setup, "antigravity", ws], check=True, capture_output=True)
+            hooks = json.loads((ws / ".gemini/config/hooks.json").read_text())["canary"]
+
+            def fire(event, **fields):
+                group = hooks[event][0]
+                cmd = group["hooks"][0] if "hooks" in group else group
+                raw = {"hookEventName": event, "conversationId": "c1", **fields}
+                reply = subprocess.run(shlex.split(cmd["command"]), input=json.dumps(raw), check=True,
+                                       text=True, capture_output=True)
+                return json.loads(reply.stdout or "{}")
+
+            for event, num, seam in [("SessionStart", 0, "START"), ("PreInvocation", 0, "PROMPT"),
+                                     ("PreInvocation", 1, "CARRY")]:
+                step = fire(event, invocationNum=num)["injectSteps"][0]
+                self.assertIn(f"CMDCANARY-{seam}-", step["systemMessage"]["systemMessage"])
+            call = {"name": "run_command", "args": {"CommandLine": "echo canary-deny; exit 1"}}
+            deny = fire("PreToolUse", toolCall=call)
+            self.assertEqual(deny["decision"], "deny")
+            self.assertIn("CMDCANARY-DENY-", deny["reason"])
+            self.assertEqual(fire("PreToolUse", toolCall=call), {})
+            result = "Command exited with code 1."
+            self.assertEqual(fire("PostToolUse", toolCall=call, result=result, error=""), {})
+            last = json.loads((ws / ".canary/log.jsonl").read_text().splitlines()[-1])
+            self.assertEqual((last["session"], last["tool"], last["result"], last["error"]),
+                             ("c1", "run_command", result, ""))
+
+
 class InstallTest(unittest.TestCase):
     """Install against a temporary home, with stand-ins for Chromeria's `t3` and `codex`."""
 
@@ -641,10 +685,12 @@ class InstallTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cli(self, *args, check=True):
+    def run_cli(self, *args, check=True, **overrides):
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{os.environ['PATH']}")
         env.pop("CLAUDE_CONFIG_DIR", None)
         env.pop("CODEX_HOME", None)
+        env.pop("GEMINI_HOME", None)
+        env.update(overrides)
         return subprocess.run([sys.executable, "-I", str(BIN), *args], capture_output=True, text=True, env=env,
                               check=check, timeout=30)
 
@@ -668,6 +714,69 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("--subject contextmd-hook", calls[0])
         self.assertIn("--scope orchestration:read", calls[0])
+
+    def test_antigravity_install_replaces_only_its_namespace(self):
+        target = self.home / "custom home/config/hooks.json"
+        target.parent.mkdir(parents=True)
+        foreign = '"agentsmd": {"PreToolUse":[{"hooks":[{"command":"allow"}]}]}, "other" : {"contextmd":1.00}'
+        original = '{' + foreign + ', "contextmd":{"obsolete":[]}}\n'
+        target.write_text(original)
+        target.chmod(0o600)
+        args = ("antigravity", "--base", str(self.base))
+        self.run_cli("install", *args, GEMINI_HOME="~/custom home")
+        installed = target.read_text()
+        self.assertIn(foreign, installed)
+        backup = target.with_name("hooks.json.contextmd-backup")
+        self.assertEqual(backup.read_text(), original)
+        for path in (target, backup):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        cmd = shlex.join(["/bin/sh", str(BIN.with_name("contextmd-hook")), "antigravity", str(self.base)])
+        commands = [{"type": "command", "command": cmd, "timeout": 5}]
+        tools = [{"matcher": "run_command|read_file|edit_file|write_file", "hooks": commands}]
+        expected = {"SessionStart": commands, "PreInvocation": commands, "PreToolUse": tools, "PostToolUse": tools}
+        self.assertEqual(json.loads(installed), {**json.loads(original), "contextmd": expected})
+        self.assertEqual(json.loads(self.run_cli("hooks", *args).stdout), {"contextmd": expected})
+        self.run_cli("install", *args, GEMINI_HOME="~/custom home")
+        self.assertEqual(target.read_text(), installed)
+
+    def test_antigravity_default_private_file_and_invalid_namespace_root(self):
+        target = self.home / ".gemini/config/hooks.json"
+        args = ("install", "antigravity", "--base", str(self.base))
+        self.run_cli(*args)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(json.loads(target.read_text())), ["contextmd"])
+        target.chmod(0o640)
+        target.write_text('{"agentsmd": {}}')
+        self.run_cli(*args)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        self.assertEqual(target.with_name("hooks.json.contextmd-backup").stat().st_mode & 0o777, 0o600)
+        for invalid in ("[]", '{"agentsmd":', '{"agentsmd":1,"agentsmd":2}'):
+            target.write_text(invalid)
+            done = self.run_cli(*args, check=False)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("hooks.json", done.stdout)
+            self.assertEqual(target.read_text(), invalid)
+
+    def test_claude_installs_once_per_enabled_home(self):
+        settings = self.base / "userdata/settings.json"
+        settings.write_text(json.dumps({
+            "providers": {"claudeAgent": {"homePath": "~/main"}},
+            "providerInstances": {
+                "work": {"driver": "claudeAgent", "config": {"configDir": "~/work"}},
+                "alias": {"driver": "claudeAgent", "config": {"homePath": str(self.home / "work")}},
+                "off": {"driver": "claudeAgent", "enabled": False, "config": {"homePath": "~/off"}},
+                "disabled": {"driver": "claudeAgent", "config": {"enabled": False, "homePath": "~/disabled"}},
+                "other": {"driver": "codex", "config": {"homePath": "~/other"}},
+            },
+        }))
+        self.run_cli("install", "claude", "--base", str(self.base))
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["main", "work"])
+        for home in self.home.iterdir():
+            self.assertIn("contextmd-hook", (home / "settings.json").read_text())
+            self.assertFalse((home / "settings.json.contextmd-backup").exists())
+        settings.write_text(json.dumps({"providerInstances": {"claudeAgent": {"driver": "claudeAgent"}}}))
+        self.run_cli("install", "claude", "--base", str(self.base), CLAUDE_CONFIG_DIR="~/env")
+        self.assertTrue((self.home / "env/settings.json").exists())
 
     def test_codex_install_trusts_only_contextmd_hooks(self):
         codex = self.home / ".codex"
@@ -709,6 +818,12 @@ class InstallTest(unittest.TestCase):
         plugin = (self.home / ".config" / "opencode" / "plugins" / "contextmd.js").read_text()
         self.assertIn(json.dumps(str(self.base)), plugin)
         self.assertNotIn("const BASE = \"__BASE__\"", plugin)
+        root = self.home / ".config/opencode"
+        (root / "plugins/contextmd.js").write_text("previous plugin")
+        self.run_cli("install", "opencode", "--base", str(self.base))
+        self.assertEqual((root / "contextmd.js.contextmd-backup").read_text(), "previous plugin")
+        self.assertEqual(list((root / "plugins").iterdir()), [root / "plugins/contextmd.js"])
+        self.assertEqual((root / "plugins/contextmd.js").read_text(), plugin)
 
     def test_reinstall_keeps_other_hooks_in_a_shared_group(self):
         settings = self.home / ".claude" / "settings.json"

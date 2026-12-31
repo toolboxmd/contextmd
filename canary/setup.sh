@@ -2,6 +2,7 @@
 # Write one host's canary hooks into a throwaway workspace.
 #   setup.sh claude|grok|opencode <workspace>
 #   setup.sh codex <workspace> <codex-home>   (hooks go into the temp CODEX_HOME)
+#   setup.sh antigravity <workspace> [gemini-home]   (use a fresh GEMINI_HOME)
 # The log is <workspace>/.canary/log.jsonl.
 set -euo pipefail
 host=$1 ws=$(cd "$2" && pwd) here=$(cd "$(dirname "$0")" && pwd)
@@ -15,12 +16,23 @@ hooks_json() {
 import json, shlex, sys
 hook, host, log, events, extra = sys.argv[1:]
 cmd = " ".join(["python3", shlex.quote(hook), "--host", host, "--log", shlex.quote(log)] + ([extra] if extra else []))
+if host == "antigravity":
+    from pathlib import Path
+    sys.path.insert(0, str(Path(hook).resolve().parents[1]))
+    from contextmd.serve.install import antigravity_hooks
+    print(json.dumps({"canary": antigravity_hooks(cmd)}))
+    sys.exit(0)
 group = [{"hooks": [{"type": "command", "command": cmd, "timeout": 5}]}]
 print(json.dumps({"hooks": {event: group for event in events.split()}}))
 EOF
 }
 
 case $host in
+  antigravity)
+    home=${3:-"$ws/.gemini"}
+    mkdir -p "$home/config"
+    # Never overwrite an existing profile's hooks.
+    (umask 077; set -C; hooks_json "" >"$home/config/hooks.json") ;;
   claude)
     mkdir -p "$ws/.claude"
     hooks_json "UserPromptSubmit PreToolUse PostToolUse PostToolUseFailure Stop" >"$ws/.claude/settings.json" ;;
